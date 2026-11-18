@@ -68,8 +68,9 @@ struct Config {
     automatic_compactions: bool,
     l0_compaction_threshold: u8,
     target_file_size: u16,
-    /// Only with the WAL on, as in `model`: with it off a flush is a
-    /// durability point, and this has to know where each one fell.
+    /// A memtable small enough to fill, so the store flushes on its own. With
+    /// the WAL off each of those is a durability point this does not see,
+    /// so the check is then the prefix property alone (`History::allows`).
     small_memtable: Option<u16>,
 }
 
@@ -116,7 +117,7 @@ fn options(c: &Config) -> Options<SimFs> {
         .disable_automatic_compactions(!c.automatic_compactions)
         .l0_compaction_threshold(1 + u64::from(c.l0_compaction_threshold % 4))
         .target_file_size(256 + u64::from(c.target_file_size % 8192));
-    if let (true, Some(bytes)) = (c.wal, c.small_memtable) {
+    if let Some(bytes) = c.small_memtable {
         o = o.memtable_size(16 * 1024 + u64::from(bytes));
     }
     o
@@ -135,8 +136,13 @@ struct History {
 
 impl History {
     /// Whether `found` is a state the store may come back as.
-    fn allows(&self, found: &Model, wal: bool) -> bool {
-        if wal {
+    ///
+    /// With the WAL off and a memtable that can fill, the store may have
+    /// flushed on its own at any batch boundary, so it may come back at any
+    /// of them from the last durable one on: still a prefix, whole batches,
+    /// and never fewer than were made durable.
+    fn allows(&self, found: &Model, wal: bool, flushes_on_its_own: bool) -> bool {
+        if wal || flushes_on_its_own {
             self.states[self.durable..].contains(found)
         } else {
             std::iter::once(self.durable)
@@ -311,7 +317,7 @@ async fn run(case: Case) {
 
     if !case.careless {
         assert!(
-            h.allows(&found, config.wal),
+            h.allows(&found, config.wal, config.small_memtable.is_some()),
             "the store came back as none of the states it may: {} batches, {} durable, \
              flushes covering {:?}",
             h.states.len() - 1,

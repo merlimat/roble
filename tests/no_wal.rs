@@ -133,6 +133,68 @@ async fn a_crash_takes_the_database_back_to_its_last_flush() {
 }
 
 #[compio::test]
+async fn never_flushed_by_hand_a_crash_keeps_a_prefix_of_whole_batches() {
+    // Oxia's configuration with nobody calling `flush`: the store flushes a
+    // memtable on its own each time one fills, and each of those flushes is
+    // a durability point. A crash then takes it back to the last one that
+    // finished — some prefix of the batches it was given, every batch in it
+    // whole, and nothing in the middle missing.
+    //
+    // Each batch writes two keys of its own and overwrites a counter, so a
+    // state that kept half a batch, or a later batch without an earlier one,
+    // is a state no prefix produces.
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let options = || {
+        Options::new()
+            .create_if_missing(true)
+            .wal(roble::Wal::Off)
+            .memtable_size(16 << 10)
+    };
+    let value = vec![b'v'; 512];
+    let mut states = vec![Model::new()];
+    {
+        let db = roble::open_with(&env, &dir, options()).await.expect("open");
+        for i in 0..200u32 {
+            let mut batch = Batch::new();
+            let mut next = states.last().expect("a state").clone();
+            for k in [format!("k{i:04}-a"), format!("k{i:04}-b")] {
+                batch.put(k.as_bytes(), &value).expect("put");
+                next.insert(k.into_bytes(), value.clone());
+            }
+            batch
+                .put(b"counter", i.to_string().as_bytes())
+                .expect("put");
+            next.insert(b"counter".to_vec(), i.to_string().into_bytes());
+            db.write_raw(&mut batch, false).await.expect("write");
+            states.push(next);
+        }
+        assert!(
+            db.unflushed_bytes() < (16 << 10) * 2,
+            "200 batches of over 1 KiB should not all still be in memory"
+        );
+    }
+
+    env.sim().crash();
+    let db = roble::open_with(&env, &dir, options())
+        .await
+        .expect("reopen");
+    let found = contents(&db).await;
+    let at = states
+        .iter()
+        .position(|s| *s == found)
+        .expect("the store came back as no prefix of whole batches");
+    assert!(
+        at > 0,
+        "the store flushed on its own, so something survived"
+    );
+    assert!(
+        at < states.len() - 1,
+        "but not the memtable it was still filling"
+    );
+}
+
+#[compio::test]
 async fn a_write_is_refused_the_sync_it_cannot_keep() {
     // Ignoring `sync` would be the silent half of a data loss: the caller
     // asked for durability, got `Ok`, and has none. Pebble refuses it too.
