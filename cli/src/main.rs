@@ -95,12 +95,13 @@ enum Command {
         #[arg(value_parser = unescape)]
         key: Box<[u8]>,
     },
-    /// Removes the entries in a range of keys
+    /// Removes the entries from --start, included, to --end, excluded
     DeleteRange {
-        /// The first key in the range; "" for the first key in the database
+        /// The first key in the range, included; "" for the first key in the
+        /// database
         #[arg(short = 's', long, value_name = "KEY", value_parser = unescape)]
         start: Box<[u8]>,
-        /// The key the range stops before
+        /// The key the range stops before, excluded: an entry under it is kept
         #[arg(short = 'e', long, value_name = "KEY", value_parser = unescape)]
         end: Box<[u8]>,
     },
@@ -114,10 +115,12 @@ enum Command {
     },
     /// Prints the entries in a range of keys, one per line as key<TAB>value
     Scan {
-        /// The first key in the range; by default, the first key in the database
+        /// The first key in the range, included; by default, the first key in
+        /// the database
         #[arg(short = 's', long, value_name = "KEY", value_parser = unescape)]
         start: Option<Box<[u8]>>,
-        /// The key the range stops before; by default, the range has no end
+        /// The key the range stops before, excluded; by default, the range has
+        /// no end
         #[arg(short = 'e', long, value_name = "KEY", value_parser = unescape)]
         end: Option<Box<[u8]>>,
         /// Prints keys and values in the layout of `hexdump -C`
