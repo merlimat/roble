@@ -45,9 +45,11 @@ and one operation fails or withholds its buffer; then the machine may crash,
 and the recovery may itself be failed partway. The store must open and read,
 and come back as it was after some number of the batches it was given: no
 fewer than a synced write or a flush made durable, no more than were tried,
-and with the WAL off one that a flush was asked to make. A recovery that
-failed partway must leave what a clean one finds. A careless caller, one
-that carries on past an error, is held only to the store opening.
+and with the WAL off one that a flush was asked to make, or, with a memtable
+small enough to fill, any batch boundary from the last durable one on, since
+the store then also flushes on its own. A recovery that failed partway must
+leave what a clean one finds. A careless caller, one that carries on past an
+error, is held only to the store opening.
 
 Checksums are skipped under `cfg(fuzzing)` as for the format targets
 (format/fuzz/README.md), so damage reaches the parsers behind them.

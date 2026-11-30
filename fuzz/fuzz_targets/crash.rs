@@ -27,7 +27,9 @@
 //!    some number of the batches it was given — no fewer than were made
 //!    durable (a synced write with the WAL on, a flush either way), and no
 //!    more than were attempted. With the WAL off, durability is the flush,
-//!    so the state it comes back as is one a flush was asked to make.
+//!    so the state it comes back as is one a flush was asked to make — or,
+//!    with a memtable small enough to fill, any batch boundary from the last
+//!    durable one on, since the store then also flushes on its own.
 //! 3. **A recovery that fails partway changes nothing**: the next open
 //!    finds what a clean recovery of the same crash finds.
 //!
@@ -68,9 +70,10 @@ struct Config {
     automatic_compactions: bool,
     l0_compaction_threshold: u8,
     target_file_size: u16,
-    /// A memtable small enough to fill, so the store flushes on its own. With
-    /// the WAL off each of those is a durability point this does not see,
-    /// so the check is then the prefix property alone (`History::allows`).
+    /// A memtable of 1 to 9 KiB, small enough for a case's writes to fill,
+    /// so the store flushes on its own. With the WAL off each of those is a
+    /// durability point this does not see, so the check is then the prefix
+    /// property alone (`History::allows`).
     small_memtable: Option<u16>,
 }
 
@@ -118,7 +121,7 @@ fn options(c: &Config) -> Options<SimFs> {
         .l0_compaction_threshold(1 + u64::from(c.l0_compaction_threshold % 4))
         .target_file_size(256 + u64::from(c.target_file_size % 8192));
     if let Some(bytes) = c.small_memtable {
-        o = o.memtable_size(16 * 1024 + u64::from(bytes));
+        o = o.memtable_size(1024 + u64::from(bytes % 8192));
     }
     o
 }
