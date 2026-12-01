@@ -62,7 +62,7 @@
 
 use roble_format::key::{Kind, SEQ_NUM_MAX};
 use roble_format::manifest::{NewTable, VersionEdit};
-use roble_format::rangedel;
+use roble_format::rangedel::{self, Tombstone};
 use roble_format::sst::{TableWriter, WriterOptions};
 use roble_format::{InternalKey, key};
 
@@ -271,7 +271,7 @@ impl<F: Fs> Db<F> {
             .join(roble_format::files::table_filename(table_num));
         let disk = self.fs().create(&path).await?;
         let entries = memtable.borrow().len() as u64;
-        let (written, new_table) =
+        let (written, new_table, deletions) =
             build_table(&memtable, &disk, table_num, self.compaction_unit()).await?;
         self.store.metrics.flush_size.record(written);
         self.store.metrics.flush_bytes.add(written);
@@ -345,6 +345,7 @@ impl<F: Fs> Db<F> {
         self.store.metrics.flushes.add(1);
         self.saw_debt();
         self.saw_table_entries(table_num, entries);
+        self.saw_table_deletions(table_num, &deletions);
         self.recount_records();
         Ok(Some(table_num))
     }
@@ -451,7 +452,7 @@ async fn build_table<D: Disk>(
     disk: &D,
     file_num: u64,
     unit: u64,
-) -> Result<(u64, NewTable)> {
+) -> Result<(u64, NewTable, Vec<Tombstone>)> {
     let mut writer = TableWriter::new(WriterOptions::default())?;
     // Where the next chunk goes, and in the end how large the table is.
     let mut at = 0u64;
@@ -571,15 +572,7 @@ async fn build_table<D: Disk>(
 
     for t in &tombstones {
         writer.add_range_deletion(&t.start, &t.end, t.seq_num)?;
-        // A tombstone's bounds count toward the table's, and its upper one
-        // is the sentinel Pebble uses: the end key at the largest sequence
-        // number there is. Without it the table would claim to end before a
-        // tombstone it holds, and a reader would skip the table for keys the
-        // tombstone covers.
-        bounds.saw_seq(t.seq_num);
-        bounds.saw_key(&key::encode(&t.start, t.seq_num, Kind::RangeDelete))?;
-        // The sentinel bounds the keys and not the sequence numbers.
-        bounds.saw_key(&key::encode(&t.end, SEQ_NUM_MAX, Kind::RangeDelete))?;
+        bounds.saw_range_deletion(t)?;
     }
 
     // Everything the walk did not take: the blocks still buffered, then the
@@ -587,9 +580,10 @@ async fn build_table<D: Disk>(
     // metaindex and the footer. For a table smaller than one chunk — which
     // is every table in the tests — this is the only write.
     let _ = write_chunk(disk, &mut at, writer.finish()?).await?;
+    let deletions = bounds.take_deletions();
     let mut new_table = bounds.into_new_table(0, file_num)?;
     new_table.size = at;
-    Ok((at, new_table))
+    Ok((at, new_table, deletions))
 }
 
 /// Appends one chunk of a table at `at`, moves `at` past it, and gives the
@@ -614,6 +608,9 @@ pub(crate) struct Bounds {
     largest: Option<Vec<u8>>,
     smallest_seq: u64,
     largest_seq: u64,
+    /// The range deletions the table holds, for the store to learn once the
+    /// table is its (`crate::open::Db::saw_table_deletions`).
+    deletions: Vec<Tombstone>,
 }
 
 impl Default for Bounds {
@@ -623,6 +620,7 @@ impl Default for Bounds {
             largest: None,
             smallest_seq: u64::MAX,
             largest_seq: 0,
+            deletions: Vec::new(),
         }
     }
 }
@@ -658,6 +656,27 @@ impl Bounds {
     pub(crate) fn saw_seq(&mut self, seq: u64) {
         self.smallest_seq = self.smallest_seq.min(seq);
         self.largest_seq = self.largest_seq.max(seq);
+    }
+
+    /// Takes account of a range deletion the table holds.
+    ///
+    /// Its bounds count toward the table's, and its upper one is the
+    /// sentinel Pebble uses: the end key at the largest sequence number there
+    /// is. Without it the table would claim to end before a tombstone it
+    /// holds, and a reader would skip the table for keys the tombstone
+    /// covers. The sentinel bounds the keys and not the sequence numbers
+    /// ([`Bounds::saw_key`]).
+    pub(crate) fn saw_range_deletion(&mut self, t: &Tombstone) -> Result<()> {
+        self.saw_seq(t.seq_num);
+        self.saw_key(&key::encode(&t.start, t.seq_num, Kind::RangeDelete))?;
+        self.saw_key(&key::encode(&t.end, SEQ_NUM_MAX, Kind::RangeDelete))?;
+        self.deletions.push(t.clone());
+        Ok(())
+    }
+
+    /// The range deletions it took account of, taken out of it.
+    pub(crate) fn take_deletions(&mut self) -> Vec<Tombstone> {
+        std::mem::take(&mut self.deletions)
     }
 
     /// The MANIFEST entry for a table with these bounds.

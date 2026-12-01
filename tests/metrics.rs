@@ -394,6 +394,85 @@ async fn a_flush_and_a_compaction_report_what_they_moved() {
     );
 }
 
+/// A store with three tables in L2, `a1`, `b1` and `c1`, and a range
+/// deletion over the last two flushed above them: a drop of two tables ahead.
+async fn a_drop_ahead(options: Options<SimFs>) -> (SimEnv, roble::Db<SimFs>) {
+    let env = SimEnv::new();
+    let db = roble::open_with(
+        &env,
+        &PathBuf::from("/db"),
+        options
+            .create_if_missing(true)
+            .disable_automatic_compactions(true),
+    )
+    .await
+    .expect("create");
+    for prefix in ["a", "b", "c"] {
+        let mut batch = Batch::new();
+        batch
+            .put(format!("{prefix}1").as_bytes(), b"v")
+            .expect("put");
+        db.write_raw(&mut batch, true).await.expect("write");
+        let table = db.flush().await.expect("flush").expect("a table");
+        let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+        db.compact(1, &l1).await.expect("compact into L2");
+    }
+    let mut batch = Batch::new();
+    batch.delete_range(b"b", b"d").expect("delete range");
+    db.write_raw(&mut batch, true).await.expect("write");
+    db.flush().await.expect("flush").expect("a table");
+    (env, db)
+}
+
+/// A drop of a table a range deletion hides whole counts as a compaction,
+/// and the tables it dropped in `roble.compaction.dropped`; it reads and
+/// writes none, so `roble.compaction.io` does not move.
+#[compio::test]
+async fn a_drop_counts_the_tables_it_dropped_unread() {
+    let (options, tag) = metered("drop");
+    let (_env, db) = a_drop_ahead(options).await;
+
+    let before = collected(reader(), &tag);
+    assert_eq!(db.drop_hidden().await.expect("drop"), 2);
+    let after = collected(reader(), &tag);
+    let moved =
+        |name: &str| after.get(name).copied().unwrap_or(0) - before.get(name).copied().unwrap_or(0);
+    assert_eq!(moved("roble.compaction.dropped"), 2, "{after:?}");
+    assert_eq!(moved("roble.compactions"), 1, "{after:?}");
+    assert_eq!(moved("roble.compaction.io"), 0, "{after:?}");
+    assert_eq!(moved("roble.compaction.tables"), 0, "{after:?}");
+}
+
+/// A drop that failed is counted and said out loud, as a merge that failed
+/// is (`a_compaction_that_failed_is_counted_and_said_out_loud`), and for the
+/// same reason: the merge task that ran it has nobody to return it to.
+#[compio::test]
+async fn a_drop_that_failed_is_counted_and_said_out_loud() {
+    let (options, tag) = metered("drop-errors");
+    let events = LazyLock::force(&EVENTS);
+    let (env, db) = a_drop_ahead(options).await;
+
+    env.sim().fail_at(1);
+    db.drop_hidden()
+        .await
+        .expect_err("the drop should have failed");
+    env.sim().stop_failing();
+
+    let seen = collected(reader(), &tag);
+    assert_eq!(
+        seen.get("roble.compaction.errors").copied(),
+        Some(1),
+        "one compaction failed: {seen:?}"
+    );
+    assert_eq!(seen.get("roble.compaction.dropped").copied(), Some(0));
+    let said = events.lock().expect("the events").clone();
+    assert!(
+        said.iter()
+            .any(|e| e.contains("a range deletion hides failed") && e.contains("/db")),
+        "and it should have been said, with the store it happened to: {said:?}"
+    );
+}
+
 #[compio::test]
 async fn the_bytes_a_write_amplification_needs_are_both_there() {
     // Pebble's write amplification is every byte written over the bytes that

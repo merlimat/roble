@@ -227,6 +227,11 @@ impl Compacting {
         !self.tables.borrow().is_empty()
     }
 
+    /// Whether a compaction underway has claimed `table`.
+    pub(crate) fn holds(&self, table: u64) -> bool {
+        self.tables.borrow().contains(&table)
+    }
+
     /// Registers `cx` to be woken when the compaction underway lets its
     /// tables go.
     pub(crate) fn park(&self, cx: &std::task::Context<'_>) {

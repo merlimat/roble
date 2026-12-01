@@ -1748,6 +1748,34 @@ The smallest share wrote 546 and 676 bytes per batch, at 5,000 and 20,000
 prefixes, where the largest table wrote 2,565 and 3,611. That is ten times
 what the flushes wrote, where the largest table had written up to 55 times.
 
+**A table a range deletion above it hides entirely leaves the version
+unread.** Before it picks, `compact_once` drops every table under L0 whose
+keys all lie under a range deletion in a level above it, each key older than
+the deletion over it (`Db::drop_hidden`, `hidden` in `src/pick.rs`). It is one
+edit that only deletes, with no table read or written: Pebble's delete-only
+compaction, which Pebble runs by default. A merge would read such a table only
+to drop every key in it. The deletions weighed are the ones the store has
+learned of its tables, from the tables it writes and the ones it opens, as it
+learns their entry counts. It keeps only those of tables still in the version
+and above the deepest level holding a table, where a trimmer's deletions come
+to rest, since a range deletion is never dropped. A store that has just opened
+drops nothing under a table until something has opened or written that table;
+Pebble reads every table's deletions in the background after it opens.
+
+Two of Pebble's checks have no counterpart here:
+
+- **A snapshot.** A roble snapshot holds the version it was taken on, and the
+  sweep keeps that version's tables (§5), so a drop takes nothing a snapshot
+  can see.
+- **The oldest deletion of a run.** Pebble merges a table's abutting deletions
+  and holds a table below against the oldest of them. A trimmer's deletions
+  abut, each over the next stretch of keys, and the keys written between two
+  of them are newer than the first, so that rule keeps exactly their tables.
+  Here a table is held against the newest deletion over each stretch its keys
+  lie in.
+
+L0 tables are never dropped, as in Pebble.
+
 **L0 sublevels.** L0 is the one level whose tables overlap, so a read may have
 to look in several of them — but not in all of them. Partition L0 into layers
 within which no two tables overlap and a read consults at most one table per

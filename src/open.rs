@@ -617,6 +617,7 @@ async fn open_dir<E: Env>(
         metrics: std::rc::Rc::clone(&metrics),
         readers: std::rc::Rc::clone(&readers),
         entries: Default::default(),
+        deletions: Default::default(),
         read_only,
     });
     let db = Db {
@@ -1928,8 +1929,14 @@ impl<F: Fs> Db<F> {
                 self.store.compacting.park(cx);
                 return std::task::Poll::Pending;
             }
-            // A reader never compacts, whatever the picker would choose.
-            if self.store.read_only || self.store.compaction_failed.get() || self.pick().is_none() {
+            // A reader never compacts, whatever the picker would choose. A
+            // table a deletion hides whole is work too, which the merge
+            // drops before it picks (`Db::compact_once`).
+            if self.store.read_only
+                || self.store.compaction_failed.get()
+                || (self.pick().is_none()
+                    && self.hidden_tables().is_ok_and(|hidden| hidden.is_empty()))
+            {
                 self.store.compaction_waiters.park(cx);
                 return std::task::Poll::Pending;
             }
@@ -2079,6 +2086,51 @@ impl<F: Fs> Db<F> {
         {
             self.recount_records();
         }
+    }
+
+    /// Takes note of the range deletions a table the store wrote holds, once
+    /// the version names it.
+    pub(crate) fn saw_table_deletions(
+        &self,
+        file_num: u64,
+        deletions: &[roble_format::rangedel::Tombstone],
+    ) {
+        if let Some(deletions) = crate::pick::Deletions::of(deletions) {
+            self.store
+                .tables
+                .deletions
+                .borrow_mut()
+                .insert(file_num, deletions);
+        }
+    }
+
+    /// The tables a range deletion above them hides entirely, which a
+    /// compaction can drop without reading them (`crate::pick::hidden`), but
+    /// none a compaction underway has claimed.
+    ///
+    /// Forgets on the way the deletions of tables the version has let go,
+    /// and of those in the deepest level holding a table, which have nothing
+    /// below them to hide. A trimmer's deletions come to rest there, since a
+    /// range deletion is never dropped (`crate::compact`). Nothing is lost by
+    /// it: a level below gains tables only from a compaction out of that one,
+    /// which writes them, and what a compaction writes is learned again. The
+    /// deletions waiting in the levels above it are kept, and they grow with
+    /// what is deleted.
+    pub(crate) fn hidden_tables(&self) -> Result<Vec<(u32, u64)>> {
+        let versions = self.version_set();
+        let version = &versions.version;
+        let deepest = (0..roble_format::manifest::NUM_LEVELS)
+            .rev()
+            .find(|&level| !version.level(level).is_empty())
+            .unwrap_or(0);
+        let above: std::collections::BTreeSet<u64> = (0..deepest)
+            .flat_map(|level| version.level(level).iter().map(|t| t.file_num))
+            .collect();
+        let mut known = self.store.tables.deletions.borrow_mut();
+        known.retain(|file_num, _| above.contains(file_num));
+        crate::pick::hidden(&versions.version, &known, |table| {
+            self.compacting().holds(table)
+        })
     }
 
     /// Re-adds the tables' known counts, dropping those the version has let
@@ -2452,6 +2504,16 @@ pub(crate) struct Tables<F: Fs> {
     /// A count a scan learns joins the estimate at the store's next recount,
     /// since a scan cannot reach the version to make one.
     entries: std::cell::RefCell<std::collections::BTreeMap<u64, u64>>,
+    /// The range deletions of each table known to hold any, learned the way
+    /// `entries` is and for the same reason: from the tables a flush or a
+    /// compaction writes, and from every table something opens.
+    ///
+    /// What the picker weighs a delete-only compaction against
+    /// (`crate::pick::hidden`). A store that has just opened knows none of
+    /// its tables' deletions, so it drops nothing under a table until
+    /// something has opened that table, or written it; Pebble reads every
+    /// table's in the background after it opens instead.
+    deletions: std::cell::RefCell<std::collections::BTreeMap<u64, crate::pick::Deletions>>,
     /// Whether the store is a reader beside a writer, for which a table that
     /// has gone is stale rather than lost ([`retired`]).
     read_only: bool,
@@ -2496,6 +2558,15 @@ impl<F: Fs> Tables<F> {
                 .is_none(),
             _ => false,
         };
+        // A reader beside a writer never drops a table, so it has no use
+        // for them.
+        let known = self.deletions.borrow().contains_key(&file_num);
+        if !self.read_only
+            && !known
+            && let Some(deletions) = crate::pick::Deletions::of(&table.tombstones)
+        {
+            self.deletions.borrow_mut().insert(file_num, deletions);
+        }
         self.caches
             .hold_table(self.store_id, file_num, std::rc::Rc::clone(&table));
         Ok((table, learned))

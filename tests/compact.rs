@@ -2367,3 +2367,173 @@ async fn a_compaction_drops_every_key_pebble_marked_obsolete() {
     assert_eq!(contents(&db).await, after);
     assert_eq!(answers(&db, &keys).await, live);
 }
+
+/// A store whose L2 holds five tables, `k00..k03`, `k04..k07` and so on to
+/// `k19`, each the output of compacting one flush on its own, and which
+/// compacts only when told.
+async fn five_tables_in_l2(env: &SimEnv, dir: &Path) -> roble::Db<SimFs> {
+    let db = create_unscheduled(env, dir).await;
+    for first in (0..20).step_by(4) {
+        let mut batch = Batch::new();
+        for i in first..first + 4 {
+            batch.put(format!("k{i:02}").as_bytes(), b"v").expect("put");
+        }
+        let table = flush_batch(&db, &mut batch).await;
+        let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+        db.compact(1, &l1).await.expect("compact into L2");
+    }
+    assert_eq!(level(&db, 2).len(), 5, "five tables in L2");
+    db
+}
+
+/// Deletes `start..end` and flushes the deletion into a table of its own.
+async fn delete_and_flush<F: Fs>(db: &roble::Db<F>, start: &[u8], end: &[u8]) -> u64 {
+    let mut batch = Batch::new();
+    batch.delete_range(start, end).expect("delete range");
+    flush_batch(db, &mut batch).await
+}
+
+/// The keys `k{i}` for `i` in `keys`, each with the value `v`.
+fn keys(keys: impl Iterator<Item = u32>) -> Model {
+    keys.map(|i| (format!("k{i:02}").into_bytes(), b"v".to_vec()))
+        .collect()
+}
+
+/// The names of the tables in `dir`.
+async fn table_files(env: &SimEnv, dir: &Path) -> Vec<String> {
+    env.sim()
+        .list(dir)
+        .await
+        .expect("list")
+        .iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".sst"))
+        .collect()
+}
+
+/// The tables of a level under L0 that a range deletion above them hides
+/// entirely leave the version at the next compaction, neither read nor
+/// rewritten, and their files go; a table the deletion hides part of stays.
+/// Pebble's delete-only compaction.
+#[compio::test]
+async fn tables_a_range_deletion_hides_whole_are_dropped_unread() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = five_tables_in_l2(&env, &dir).await;
+    let l2 = level(&db, 2);
+    // The second and third tables whole, and two keys of the fourth.
+    let deletion = delete_and_flush(&db, b"k04", b"k14").await;
+
+    let fs: &SimFs = env.sim();
+    let read = fs.bytes_read();
+    let before = table_files(&env, &dir).await;
+    assert_eq!(db.compact_once().await.expect("compact"), Vec::<u64>::new());
+    assert_eq!(fs.bytes_read(), read, "nothing was read");
+    assert_eq!(
+        level(&db, 2),
+        [l2[0], l2[3], l2[4]],
+        "the two it hides went"
+    );
+    assert_eq!(level(&db, 0), [deletion], "and the deletion stays");
+    let after = table_files(&env, &dir).await;
+    let gone: Vec<String> = [l2[1], l2[2]]
+        .map(roble_format::files::table_filename)
+        .into();
+    assert_eq!(
+        before
+            .into_iter()
+            .filter(|f| !gone.contains(f))
+            .collect::<Vec<_>>(),
+        after,
+        "their files went, and no table was written"
+    );
+    assert_eq!(contents(&db).await, keys((0..4).chain(14..20)));
+
+    // A second look finds nothing more to drop.
+    assert_eq!(db.drop_hidden().await.expect("drop"), 0);
+}
+
+/// Deletions made one after another, each over the next stretch of keys,
+/// drop the tables of keys written between them.
+///
+/// The two deletions end up in one table, and the keys `k10..k19` in a table
+/// below it, written after the first deletion and before the second. Only
+/// the second lies over them, and they are older than it. Weighed against
+/// the oldest deletion of the two, as Pebble weighs a table's abutting
+/// deletions, they would be newer, and their table would stay.
+#[compio::test]
+async fn abutting_deletions_made_at_different_times_drop_the_keys_written_between() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    let to_l2 = async |db: &roble::Db<SimFs>, keys: std::ops::Range<u32>| {
+        let mut batch = Batch::new();
+        for i in keys {
+            batch.put(format!("k{i:02}").as_bytes(), b"v").expect("put");
+        }
+        let table = flush_batch(db, &mut batch).await;
+        let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+        db.compact(1, &l1).await.expect("compact into L2")
+    };
+
+    to_l2(&db, 0..10).await;
+    let first = delete_and_flush(&db, b"k00", b"k05").await;
+    to_l2(&db, 10..20).await;
+    let second = delete_and_flush(&db, b"k05", b"k20").await;
+    // Both deletions into one table of L1, which the store learns as the
+    // compaction writes it.
+    db.compact(0, &[first, second])
+        .await
+        .expect("compact into L1");
+    assert_eq!(level(&db, 1).len(), 1, "one table holds both deletions");
+    assert_eq!(level(&db, 2).len(), 2, "over two tables of keys");
+
+    assert_eq!(db.drop_hidden().await.expect("drop"), 2);
+    assert_eq!(level(&db, 2), Vec::<u64>::new(), "both went");
+    assert_eq!(contents(&db).await, Model::new());
+}
+
+/// A snapshot taken before a deletion goes on reading the tables the
+/// deletion's drop took out of the version: it holds the version it was
+/// taken on, whose tables the sweep keeps.
+#[compio::test]
+async fn a_snapshot_reads_the_tables_a_drop_took_away() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = five_tables_in_l2(&env, &dir).await;
+    let snapshot = db.snapshot().expect("snapshot");
+    delete_and_flush(&db, b"k04", b"k14").await;
+
+    assert_eq!(db.drop_hidden().await.expect("drop"), 2);
+    assert_eq!(db.get(b"k05", Comparison::Equal).await.expect("get"), None);
+    let found = snapshot
+        .get(b"k05", Comparison::Equal)
+        .await
+        .expect("get through the snapshot");
+    assert_eq!(found.map(|f| f.value), Some(b"v".to_vec()));
+}
+
+/// After a reopen the store knows none of its tables' deletions, so a table
+/// they hide is dropped only once something has opened the table holding
+/// the deletion — here a lookup of a key it deletes.
+#[compio::test]
+async fn a_reopened_store_drops_what_it_learns_of_as_tables_open() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let l2 = {
+        let db = five_tables_in_l2(&env, &dir).await;
+        delete_and_flush(&db, b"k04", b"k14").await;
+        level(&db, 2)
+    };
+    let db = open_unscheduled(&env, &dir).await;
+    assert_eq!(
+        db.drop_hidden().await.expect("drop"),
+        0,
+        "nothing known yet"
+    );
+    assert_eq!(level(&db, 2), l2);
+
+    assert_eq!(db.get(b"k05", Comparison::Equal).await.expect("get"), None);
+    assert_eq!(db.drop_hidden().await.expect("drop"), 2);
+    assert_eq!(level(&db, 2), [l2[0], l2[3], l2[4]]);
+}

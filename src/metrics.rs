@@ -147,6 +147,11 @@ const COMPACTION_TABLES: CounterDef = CounterDef::new("roble.compaction.tables")
 const COMPACTION_IO: CounterDef = CounterDef::new("roble.compaction.io")
     .unit("By")
     .description("Bytes that compactions read and wrote");
+const COMPACTION_DROPPED: CounterDef = CounterDef::new("roble.compaction.dropped")
+    .unit("{table}")
+    .description(
+        "Tables a range deletion above them hid entirely, which compactions dropped unread",
+    );
 const DISK_IO: CounterDef = CounterDef::new("roble.disk.io")
     .unit("By")
     .description("Bytes the store read from and wrote to its files");
@@ -345,6 +350,9 @@ pub(crate) struct Metrics {
     pub(crate) compaction_tables: [Counter; 2],
     /// Bytes read and written, in that order.
     pub(crate) compaction_io: [Counter; 2],
+    /// Tables dropped without being read, because a range deletion hid all
+    /// of each (`crate::pick::hidden`).
+    pub(crate) compaction_dropped: Counter,
     pub(crate) read: Io,
     pub(crate) written: Io,
     pub(crate) read_duration: Latency,
@@ -395,6 +403,7 @@ impl Metrics {
             compaction_errors: Errors::new(meter, COMPACTION_ERRORS),
             compaction_tables: ["read", "write"].map(|d| meter.counter(COMPACTION_TABLES, &io(d))),
             compaction_io: ["read", "write"].map(|d| meter.counter(COMPACTION_IO, &io(d))),
+            compaction_dropped: meter.counter(COMPACTION_DROPPED, &[]),
             read: Io::new(meter, "read"),
             written: Io::new(meter, "write"),
             read_duration: meter.latency(DISK_READ_DURATION, &[]),

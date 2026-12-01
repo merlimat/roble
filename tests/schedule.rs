@@ -685,3 +685,46 @@ async fn a_store_that_records_no_more_is_not_asked_to_flush_or_compact_again() {
         "no failure in the flush left the store refusing to record, so nothing here was refused"
     );
 }
+
+/// A table a range deletion above it hides whole is work a waiting task is
+/// told of, though the picker has no level over its allowance: the task's
+/// compaction drops it (`Db::compact_once`), and then there is nothing more.
+#[compio::test]
+async fn a_table_a_deletion_hides_whole_is_work_for_a_waiting_task() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = roble::open_with(
+        &env,
+        &dir,
+        Options::new()
+            .create_if_missing(true)
+            .background_tasks(false)
+            .disable_automatic_compactions(true),
+    )
+    .await
+    .expect("create");
+    let mut batch = Batch::new();
+    for key in [&b"k1"[..], b"k2"] {
+        batch.put(key, b"v").expect("put");
+    }
+    db.write_raw(&mut batch, true).await.expect("write");
+    let table = db.flush().await.expect("flush").expect("a table");
+    let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+    db.compact(1, &l1).await.expect("compact into L2");
+    assert!(!wanted_now(&db), "nothing to do yet");
+
+    let mut batch = Batch::new();
+    batch.delete_range(b"k0", b"k3").expect("delete range");
+    db.write_raw(&mut batch, true).await.expect("write");
+    db.flush().await.expect("flush").expect("a table");
+    assert!(db.pick().is_none(), "no level is over its allowance");
+    assert!(wanted_now(&db), "but the table in L2 is hidden whole");
+
+    db.compact_once().await.expect("compact");
+    assert_eq!(
+        levels(&db),
+        [1, 0, 0, 0, 0, 0, 0],
+        "only the deletion is left"
+    );
+    assert!(!wanted_now(&db), "and nothing more to do");
+}
