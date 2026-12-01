@@ -192,6 +192,9 @@ async fn main() {
     // the disk, which is the point: Go Pebble is what says the repr beneath
     // it is unchanged by having an index over it.
     let mut wrote: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // What Pebble should find deleted: `alpha`, which every mode deletes
+    // below, and in `--compact` the key the range deletion hides.
+    let mut deleted: Vec<Vec<u8>> = vec![b"alpha".to_vec()];
 
     let mut batch = db.indexed_batch();
     for i in 0..8 {
@@ -257,6 +260,43 @@ async fn main() {
     }
 
     if compact {
+        // A key the range deletion below will hide, older than it and two
+        // levels down, so that the deletion has something left to hide and
+        // goes on into the merge's output, where the split clips it; and
+        // `tail`, past the deletion's end in the same table, so that the
+        // table is not dropped whole under the deletion first. Everything
+        // goes down with them, so the merge below takes only what follows.
+        let mut batch = db.indexed_batch();
+        for k in [&b"split-5000"[..], b"tail"] {
+            batch
+                .put(k, b"buried")
+                .unwrap_or_else(|e| fail(&format!("put: {e}")));
+        }
+        batch
+            .commit()
+            .await
+            .unwrap_or_else(|e| fail(&format!("commit: {e}")));
+        db.flush()
+            .await
+            .unwrap_or_else(|e| fail(&format!("flush: {e}")))
+            .unwrap_or_else(|| fail("flush wrote nothing"));
+        for level in 0..2 {
+            let tables: Vec<u64> = db
+                .versions()
+                .version
+                .level(level)
+                .iter()
+                .map(|t| t.file_num)
+                .collect();
+            if !tables.is_empty() {
+                db.compact(level, &tables)
+                    .await
+                    .unwrap_or_else(|e| fail(&format!("compact: {e}")));
+            }
+        }
+        wrote.push((b"tail".to_vec(), b"buried".to_vec()));
+        deleted.push(b"split-5000".to_vec());
+
         // A second table over the same keys, so the merge has versions to
         // drop; a range deletion so the output carries a range-deletion
         // block; and enough bulk after it, inside its range, that the output
@@ -433,13 +473,16 @@ async fn main() {
     for (k, v) in &wrote {
         out.push_str(&format!("{} {}\n", hex(k), hex(v)));
     }
-    out.push_str(&format!("deleted {}\n", hex(b"alpha")));
+    for k in &deleted {
+        out.push_str(&format!("deleted {}\n", hex(k)));
+    }
     std::fs::write(at.join("roble-wrote.txt"), out)
         .unwrap_or_else(|e| fail(&format!("write the expectation: {e}")));
 
     println!(
-        "roble wrote {} keys and one delete to {} ({})",
+        "roble wrote {} keys and {} deletes to {} ({})",
         wrote.len(),
+        deleted.len(),
         dir.display(),
         if flush { "flushed" } else { "log only" }
     );
