@@ -361,9 +361,11 @@ impl<D: Disk> Level<D> {
             self.iter = None;
             return Ok(());
         }
-        // `>` and not `>=` is not pinned by a test, and need not be (§12): a
-        // table starting at the target has its first entry for an answer
-        // either way, found by the seek below or by the wait.
+        // `>` and not `>=`. A table starting at the target has its first
+        // entry for an answer either way, found by the seek below or by the
+        // wait. Opened now, though, a range deletion it starts with is known
+        // to the sources sought after this one, and those it hides are sought
+        // straight to its end rather than to the target (`Scan::sought`).
         if self.metas()[i].smallest_user_key()? > user {
             self.at = i;
             self.deferred = Some(Dir::Forward);
@@ -1463,6 +1465,8 @@ impl<F: Fs> Scan<F> {
             if !level.is_valid() {
                 continue;
             }
+            // The span's end is outside it: a level there, or waiting at a
+            // table that starts there, holds nothing the deletion hides.
             let inside = {
                 let user = InternalKey::decode(level.key())?.user_key;
                 self.covering.start.as_slice() <= user && user < self.covering.end.as_slice()
