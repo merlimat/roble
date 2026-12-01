@@ -1723,6 +1723,31 @@ stays in L0, and a scan hides a key that `get` finds. `pick()` takes L0 whole.
 would leave such a table behind. Pebble's base compaction keeps the same rule
 by growing over the older tables (`internal/manifest/l0_sublevels.go`).
 
+**Below L0 a compaction takes one table: the one whose overlap with the level
+below is the smallest share of its own size.** That overlap is what the merge
+reads and writes again besides the table, so this is the pick that moves a
+byte down for the fewest bytes written. It is RocksDB's `kMinOverlappingRatio`,
+and Pebble's `pickCompactionSeedFile` picks the same way. The share is
+compared by cross-multiplying, as the levels' scores are, and a tie goes to
+the lower file number.
+
+It replaced taking the largest table, which looked like the cheaper rule and
+was not. A merge cuts its outputs by an estimate that leaves out the filter it
+writes afterwards, so a table's size grows with the entries it holds. Where
+writes land at many places at once, the tables holding the most are the ones
+spread widest over the key space. An index that appends under thousands of
+prefixes at once, each at its own end of the key space, showed what that does. Over 100 million batches the largest
+pick locked onto the two ends of the key space:
+
+- An L1 table it picked overlapped 31 to 40 times its size in L2, against a
+  level mean of 7 to 8.
+- An L2 table it picked overlapped 89 times its size in L3, against 2.8.
+- With 20,000 prefixes, 54 MiB of L1's 64 never left it.
+
+The smallest share wrote 546 and 676 bytes per batch, at 5,000 and 20,000
+prefixes, where the largest table wrote 2,565 and 3,611. That is ten times
+what the flushes wrote, where the largest table had written up to 55 times.
+
 **L0 sublevels.** L0 is the one level whose tables overlap, so a read may have
 to look in several of them — but not in all of them. Partition L0 into layers
 within which no two tables overlap and a read consults at most one table per
@@ -2621,6 +2646,8 @@ Stated rather than quietly decided:
   key space as Pebble's L6 does, and the scan gap survives matching the table
   count, so the shape is not what is costing the reads. It remains a question
   about what Go Pebble will do with a shard roble shaped, not about speed.
+  Which table a level gives up has since stopped being one: that is Pebble's
+  rule now, because the largest table cost about five times the writes (§9).
 - **What a cold read costs**, which the benchmark asked rather than answered.
   `bench/`'s `get-cold` phase closes every store, opens it again and does one
   point lookup, which is the state a shard Oxia has just been handed is in.

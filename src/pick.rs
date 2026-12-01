@@ -21,9 +21,9 @@
 //!
 //! Compatibility constrains the files a compaction produces, not when it runs
 //! or what it picks, so this is roble's own and is deliberately simpler than
-//! Pebble's — which sizes levels dynamically against the lowest non-empty one
-//! and spreads its work across a level with a key cursor it carries between
-//! compactions.
+//! Pebble's, which sizes levels dynamically against the lowest non-empty one.
+//! Inside a level it picks as Pebble does: the table that takes the fewest
+//! bytes of the level below along with it, for its size.
 //!
 //! **One thing it does not do**, and it is §9 asking rather than an
 //! oversight: it reads no clock and draws no random number. A picker that did
@@ -53,7 +53,7 @@ use roble_format::manifest::NUM_LEVELS;
 use crate::env::Fs;
 use crate::error::Result;
 use crate::open::Db;
-use crate::version::Version;
+use crate::version::{Table, Version, partition};
 
 /// How deep L0 may grow, in layers, before a write waits for it to drain.
 ///
@@ -321,18 +321,52 @@ fn inputs_at(version: &Version, level: u32) -> Vec<u64> {
         // that got us here.
         return tables.iter().map(|t| t.file_num).collect();
     }
-    // One table, the largest. It moves the most bytes down for one merge,
-    // and it is a choice that makes progress: the table it picks is gone
-    // afterwards, so the next pick is a different one. Pebble rotates
-    // through a level by key instead, to spread compactions evenly over the
-    // key space; that needs a cursor carried between compactions, and this
-    // does not.
+    // One table: the one whose overlap with the level below is the smallest
+    // share of its own size. That overlap is what the merge reads and writes
+    // again besides the table itself, so this is the pick that moves a byte
+    // down for the fewest bytes written. It is RocksDB's
+    // `kMinOverlappingRatio`, and Pebble's `pickCompactionSeedFile` picks
+    // the same way.
     //
-    // Ties by file number, so two tables of the same size do not leave the
+    // The largest table, which this used to take, looks like the cheaper
+    // rule and is not one. A merge cuts its outputs by an estimate that
+    // leaves out the filter written after it, so a table's size grows with
+    // the entries it holds. Where writes land at many places at once, the
+    // tables holding the most are the ones spread widest over the key space.
+    // Picking those took the widest table at every turn, against a level
+    // below it overlapped many times over, while the narrow tables between
+    // them stayed where they were.
+    //
+    // Compared by cross-multiplying, as the levels' scores are, and ties by
+    // file number, so two tables with the same share do not leave the
     // decision to whatever order the version happens to hold them in.
+    let below = version.level(level + 1);
+    let all_below: u64 = below.iter().map(|t| t.size).sum();
     tables
         .iter()
-        .max_by_key(|t| (t.size, std::cmp::Reverse(t.file_num)))
-        .map(|t| vec![t.file_num])
+        .map(|t| (overlap(t, below).unwrap_or(all_below), t))
+        .min_by(|(over_a, a), (over_b, b)| {
+            ((*over_a as u128) * (b.size as u128))
+                .cmp(&((*over_b as u128) * (a.size as u128)))
+                .then(a.file_num.cmp(&b.file_num))
+        })
+        .map(|(_, t)| vec![t.file_num])
         .unwrap_or_default()
+}
+
+/// The bytes of `below` a compaction of `table` would take along with it.
+///
+/// The test is the one `crate::compact` joins the level below by, bounds
+/// inclusive at both ends, so this is what that merge will read. `below` is
+/// a level under L0, whose tables are disjoint and in key order, so the ones
+/// meeting `table` are a run found by two binary searches.
+///
+/// A bound that does not decode makes its caller count the whole level
+/// below, which is the most it could be. It cannot happen to a database that
+/// opened, as with [`l0_depth`].
+fn overlap(table: &Table, below: &[Table]) -> Result<u64> {
+    let (lo, hi) = (table.smallest_user_key()?, table.largest_user_key()?);
+    let from = partition(below, |t| Ok(t.largest_user_key()? < lo))?;
+    let to = partition(below, |t| Ok(t.smallest_user_key()? <= hi))?;
+    Ok(below[from..to.max(from)].iter().map(|t| t.size).sum())
 }
