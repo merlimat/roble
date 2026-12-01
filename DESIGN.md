@@ -955,7 +955,14 @@ level order for a tombstone in L1 or below — every deeper level's keys in its
 range are older — and the version's sequence numbers for one in a memtable or
 L0, whose tables below are checked to be older than it. So a floor or a scan
 crossing a deleted range costs a seek a level, where it once stepped and read
-through every key of the range. A memtable's keys are still stepped: it
+through every key of the range. A seek whose target a tombstone covers does
+not even read the block it lands in: the sources are sought newest first, L0's
+tables among them, and the tombstones of those already sought are carried to
+the rest, so a level one wholly hides is sought to the edge of its range
+rather than to the target, as RocksDB's and Pebble's merging iterators seek.
+Sought to the target, the level read the block there only to find its keys
+deleted, and past the block cache that was a read from the device for each
+such seek. A memtable's keys are still stepped: it
 records no sequence numbers to skip them by, and holds a memtable's worth. A
 point lookup of a deleted key stops at the tombstone in the same way, reading
 no block of the tables it makes too old (`get` above).

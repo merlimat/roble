@@ -837,6 +837,102 @@ async fn a_floor_or_ceiling_over_a_range_deletion_reads_past_it_not_through_it()
     }
 }
 
+/// A floor or ceiling whose probe a range deletion covers reads no block of
+/// the span at all, wherever the tombstone is: in the memtable, in L0, or in
+/// L1 over the keys it deletes in L2, and in the memtable or in a newer table
+/// of L0 over keys in L0. The source is sought straight to the tombstone's
+/// edge, where the answer is, instead of to the probe, where it would read
+/// the block the probe is in only to find its keys deleted.
+///
+/// Each seek has a store of its own, so that neither finds a block the other
+/// read. The blocks holding the answers, and every table, are read before the
+/// count starts, so what is counted is any block the seek reads inside the
+/// span. Without the edge seek, each read the block the probe is in: 1,585
+/// bytes in L2 and 16,366 in L0. With the edge seek but L0 sought oldest
+/// first, the seeks over keys in L0 read theirs still, since the table
+/// holding the keys was sought before the newer one holding the tombstone.
+#[compio::test]
+async fn a_floor_or_ceiling_into_a_range_deletion_reads_no_block_inside_it() {
+    let mut read_inside = Vec::new();
+    for (at, keys_at) in [
+        ("memtable", 2),
+        ("L0", 2),
+        ("L1", 2),
+        ("memtable", 0),
+        ("L0", 0),
+    ] {
+        for (comparison, answer) in [
+            (Comparison::Floor, b"k0099"),
+            (Comparison::Ceiling, b"k3900"),
+        ] {
+            let env = SimEnv::new();
+            let dir = PathBuf::from("/db");
+            {
+                let db = open_manual(&env, &dir).await;
+                table_at(
+                    &db,
+                    (0..4000).map(|i| format!("k{i:04}")),
+                    &[b'v'; 100],
+                    keys_at,
+                )
+                .await;
+                if at != "memtable" {
+                    let mut batch = Batch::new();
+                    batch
+                        .delete_range(b"k0100", b"k3900")
+                        .expect("delete range");
+                    db.write_raw(&mut batch, true).await.expect("write");
+                    let table = db.flush().await.expect("flush").expect("a table");
+                    if at == "L1" {
+                        db.compact(0, &[table]).await.expect("compact");
+                    }
+                }
+            }
+            let db = open_manual(&env, &dir).await;
+            if at == "memtable" {
+                let mut batch = Batch::new();
+                batch
+                    .delete_range(b"k0100", b"k3900")
+                    .expect("delete range");
+                db.write_raw(&mut batch, true).await.expect("write");
+            }
+            // The answers' blocks, and the tombstone's table, which a lookup
+            // of a deleted key opens without reading any block of what it
+            // deletes.
+            for key in [b"k0099", b"k3900"] {
+                db.get(key, Comparison::Equal)
+                    .await
+                    .expect("get")
+                    .expect("there");
+            }
+            assert_eq!(
+                db.get(b"k2000", Comparison::Equal).await.expect("get"),
+                None,
+                "{at}: deleted"
+            );
+            let fs: &SimFs = env.sim();
+
+            let before = fs.bytes_read();
+            let found = db.get(b"k2000", comparison).await.expect("seek");
+            let read = fs.bytes_read() - before;
+            assert_eq!(
+                found.map(|f| f.key),
+                Some(answer.to_vec()),
+                "{at}: {comparison:?}"
+            );
+            if read != 0 {
+                read_inside.push(format!(
+                    "{at} over L{keys_at}: a {comparison:?} read {read} bytes"
+                ));
+            }
+        }
+    }
+    assert!(
+        read_inside.is_empty(),
+        "seeks into the deleted span read inside it: {read_inside:?}"
+    );
+}
+
 /// What a skip past a range tombstone must leave alone, in both directions:
 /// keys written into the span after the tombstone — in the memtable, and in
 /// a table of their own flushed after the one holding it — and a snapshot
