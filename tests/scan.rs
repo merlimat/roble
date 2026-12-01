@@ -933,6 +933,134 @@ async fn a_floor_or_ceiling_into_a_range_deletion_reads_no_block_inside_it() {
     );
 }
 
+/// A ceiling at the first key a range deletion covers reads no block of what
+/// the deletion hides, when the deletion's table starts at that key.
+///
+/// A level's seek opens a table starting at its target rather than waiting at
+/// it, as it waits at one starting past the target (`Level::seek_ge`). Either
+/// way the table's first entry is the level's answer, but opened, the table's
+/// range deletion is known before the levels below are sought, and they go
+/// straight to its end (`Scan::sought`). Waited at, it was found only when the
+/// merge reached it, after the level below had read the block at the target,
+/// every key in it deleted: 1,584 bytes here.
+#[compio::test]
+async fn a_ceiling_at_the_start_of_a_range_deletion_reads_no_block_it_hides() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    {
+        let db = open_manual(&env, &dir).await;
+        table_at(&db, (0..4000).map(|i| format!("k{i:04}")), &[b'v'; 100], 2).await;
+        // The deletion in a table of its own in L1, which starts where it does.
+        let mut batch = Batch::new();
+        batch
+            .delete_range(b"k0100", b"k3900")
+            .expect("delete range");
+        db.write_raw(&mut batch, true).await.expect("write");
+        let table = db.flush().await.expect("flush").expect("a table");
+        db.compact(0, &[table]).await.expect("compact");
+    }
+    let db = open_manual(&env, &dir).await;
+    // The answer's block, and the deletion's table, which a lookup of a
+    // deleted key opens without reading a block of what it deletes.
+    db.get(b"k3900", Comparison::Equal)
+        .await
+        .expect("get")
+        .expect("there");
+    assert_eq!(
+        db.get(b"k0100", Comparison::Equal).await.expect("get"),
+        None,
+        "deleted"
+    );
+    let fs: &SimFs = env.sim();
+
+    let before = fs.bytes_read();
+    let found = db
+        .get(b"k0100", Comparison::Ceiling)
+        .await
+        .expect("ceiling");
+    let read = fs.bytes_read() - before;
+    assert_eq!(found.map(|f| f.key), Some(b"k3900".to_vec()), "ceiling");
+    assert_eq!(read, 0, "the ceiling read {read} bytes under the deletion");
+}
+
+/// A `Lower` of the first key of a table, in a level below L0, reads nothing
+/// of that table: the level is searched for the last table starting below
+/// the key, and the table starting at it is not one of them
+/// (`version::starting_below`). Counted among them, the table was opened and
+/// read, 946 bytes of it here, only for the level to step back to the table
+/// before.
+#[compio::test]
+async fn a_lower_at_the_first_key_of_a_table_reads_nothing_of_that_table() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    {
+        let db = open_manual(&env, &dir).await;
+        table_at(&db, (0..50).map(|i| format!("k{i:02}")), b"v", 2).await;
+        table_at(&db, (50..100).map(|i| format!("k{i:02}")), b"v", 2).await;
+        assert_eq!(db.versions().version.level(2).len(), 2, "two tables in L2");
+    }
+    let db = open_manual(&env, &dir).await;
+    // The answer's block, in the first table.
+    db.get(b"k49", Comparison::Equal)
+        .await
+        .expect("get")
+        .expect("there");
+    let fs: &SimFs = env.sim();
+
+    let before = fs.bytes_read();
+    let found = db.get(b"k50", Comparison::Lower).await.expect("lower");
+    let read = fs.bytes_read() - before;
+    assert_eq!(found.map(|f| f.key), Some(b"k49".to_vec()), "lower");
+    assert_eq!(read, 0, "the lower read {read} bytes of the table after");
+}
+
+/// A step over a range deletion's span leaves alone a level waiting at a
+/// table that starts at the span's end, which holds nothing the deletion
+/// hides. The skip moves on only the levels whose key is inside the span
+/// (`Scan::skip_covered`), and the end is not in it: counted in, the waiting
+/// level was sought to the end and its table opened and read, 612 bytes of it
+/// here, though the step is answered before the end, by a key written into
+/// the span after the deletion.
+#[compio::test]
+async fn a_skip_past_a_range_deletion_leaves_a_table_starting_at_its_end_unopened() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    {
+        let db = open_manual(&env, &dir).await;
+        // L2: a key before the deletion to come, and one it will hide.
+        table_at(&db, ["k10", "k25"].map(String::from).into_iter(), b"old", 2).await;
+        // L1: a table starting where the deletion will end.
+        table_at(&db, ["k30", "k40"].map(String::from).into_iter(), b"old", 1).await;
+    }
+    let db = open_manual(&env, &dir).await;
+    // In the memtable: the deletion, and then a key written into its span.
+    let mut batch = Batch::new();
+    batch.delete_range(b"k20", b"k30").expect("delete range");
+    db.write_raw(&mut batch, true).await.expect("write");
+    let mut batch = Batch::new();
+    batch.put(b"k27", b"new").expect("put");
+    db.write_raw(&mut batch, true).await.expect("write");
+    let fs: &SimFs = env.sim();
+
+    let mut scan = db.range(..).expect("scan");
+    scan.seek_ge(b"k10").await.expect("seek");
+    assert_eq!(scan.key(), b"k10", "seek");
+    let before = fs.bytes_read();
+    scan.next().await.expect("next");
+    let read = fs.bytes_read() - before;
+    assert_eq!(scan.key(), b"k27", "k25 is under the deletion");
+    assert_eq!(
+        read, 0,
+        "the step read {read} bytes of the table at the deletion's end"
+    );
+    let mut rest = Vec::new();
+    while scan.is_valid() {
+        rest.push(String::from_utf8(scan.key().to_vec()).expect("utf8"));
+        scan.next().await.expect("next");
+    }
+    assert_eq!(rest, ["k27", "k30", "k40"], "the rest");
+}
+
 /// What a skip past a range tombstone must leave alone, in both directions:
 /// keys written into the span after the tombstone — in the memtable, and in
 /// a table of their own flushed after the one holding it — and a snapshot
