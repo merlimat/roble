@@ -1464,6 +1464,40 @@ the restart array and then scans within a restart interval, without decoding the
 block into owned values. This is what lets an uncompressed cached block be the
 bytes that came off the disk.
 
+**A block the cache holds is searched through a summary of its restart keys**
+(`Summary` in `block/restart.rs`). A binary search over the restart array
+reads one restart key per step, each in its own part of the block, and in a
+block the CPU has not cached each read is a miss that waits for the
+comparison before it to say where the next one is. On the benchmark's 16 KiB
+blocks, with seven restart points each, a seek took 0.74 µs in such a block
+and 0.12 µs in one the CPU held: about four misses in a row, the interval
+included. The summary keeps, for each restart key, the eight bytes of its
+user key that follow the prefix all of them share, as a big-endian integer,
+and that prefix once; the search compares the integers and reads restart keys
+only where the target's eight bytes tie with one's. It is made at a block's
+first seek, when the block has usually just been read, and kept beside the
+block in the cache (§8). It took the same seeks to 0.47 and 0.10 µs. Over
+the benchmark's in-cache store, five rounds in rotated order against the
+build before it: `get` 1.14x, `floor` 1.08x, `scan-short` 0.99x, and a full
+scan, which never reads a summary, 0.97x, where a second copy of the build
+before it ran 1.00x, 1.00x, 1.02x and 0.98x. Past the block cache, with the
+store in the page cache and the same five rotated rounds, `get` was 1.02x and
+`floor` 1.04x of the mean of two copies of the build before it, which
+differed by 4% between themselves: building a summary at nearly every seek
+there does not show. The summary is handed to the seek beside the block
+rather than carried inside the `Block` view: that view is made on every scan
+step, and grown by a field it ran the full scan at 0.89x.
+
+**Two more changes to the seek measured nothing, and were left out.**
+- Reading a byte of every line of the interval before scanning it overlaps
+  the scan's misses. It saved 0.01–0.02 µs of a seek in a block the CPU had
+  not cached, cost 0.01 µs in one it held, and over the in-cache store the
+  difference was inside the noise.
+- Comparing each scanned entry only from the byte where it can first differ
+  from the target, which prefix compression makes known, timed the same as
+  comparing it whole: 102.9 ns against 102.9 in a block the CPU held, and
+  461 against 464 in one it did not.
+
 ## 8. Memory and caches
 
 **Caches belong to the thread.** A `Caches` value is created per runtime thread
@@ -1547,7 +1581,13 @@ from 255,830 to 281,456 a second (1.10x) and `floor` from 204,016 to 219,310
 miss is the common case. A miss still allocates three times per block: the
 buffer itself, which the cache then owns; the `Rc` the cache shares it
 through; and the I/O runtime's box for the operation, which is compio's
-(`tests/missed_block_memory.rs`).
+(`tests/missed_block_memory.rs`). A seek into the block makes a fourth, small
+one: the summary of its restart keys (§7), which stays with the block while
+the cache holds it. The budget counts the block's bytes and not the summary,
+as it does not count the cache's own bookkeeping; a summary is eight bytes a
+restart point and the prefix its restart keys share, 87 bytes for a 16 KiB
+block of the benchmark's records (0.54%). The in-cache benchmark's peak RSS
+went from 211 MiB to 214.
 
 **Memtables** are arenas of a configured size, 4 MiB to match Oxia. A store's
 memory is its memtables plus its share of the thread's caches plus its

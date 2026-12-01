@@ -39,6 +39,10 @@
 //! - **The search is for the *last* restart at or before the target**, not the
 //!   first one after it. Landing one interval late skips entries that belong to
 //!   the answer, and a scan that starts too early is merely slower.
+//!
+//! A block held for more than one seek can be searched through a [`Summary`]
+//! of its restart keys, which the search reads instead of the keys
+//! themselves.
 
 use std::ops::Range;
 
@@ -149,6 +153,185 @@ impl<'a> Parts<'a> {
         }
         Ok(&self.entries[raw.fresh])
     }
+
+    /// The user key of the key stored at restart point `i`.
+    fn restart_user_key(&self, i: usize) -> Result<&'a [u8]> {
+        Ok(key::split_encoded(self.restart_key(i)?)?.0)
+    }
+}
+
+/// A block's restart keys, cut down to what the search for a restart point
+/// needs, so that a seek reads none of them.
+///
+/// **What a seek in a block waits on is memory, not comparisons.** In a block
+/// the CPU has not cached, every restart key the binary search reads is a
+/// cache miss, and each waits for the comparison before it to say which key
+/// is next, so they come one after another. On the benchmark's 16 KiB blocks
+/// that was about four misses in a row, interval included. A summary is one
+/// small allocation, and the search reads it instead, which took a seek in a
+/// block the CPU had not cached from 0.74 to 0.47 µs, and one in a block it
+/// held from 0.12 to 0.10 µs.
+///
+/// For each restart key it keeps the eight bytes of the key's user key that
+/// follow the prefix every restart key's user key shares, as a big-endian
+/// integer, and it keeps that prefix once. A target with the same prefix is
+/// cut down the same way, and then a smaller integer is a smaller user key,
+/// and so a smaller key whatever the trailers say. A user key that ends inside
+/// the eight bytes is padded with zeros, which keeps that true: it is a prefix
+/// of any longer key that agrees with it so far, and sorts first, as its
+/// zeros do. Equal integers say nothing, and the search compares those
+/// restart keys whole — so a block whose restart keys differ only further on,
+/// or hold one user key at many sequence numbers, is searched by its keys as
+/// it would be without a summary.
+///
+/// Made once by whatever holds a block for many seeks, and handed to
+/// [`Cursor::seek_ge_summarized`] and [`Cursor::seek_lt_summarized`] beside
+/// the block. A seek without one searches the restart keys.
+///
+/// It goes beside the block rather than inside [`Block`]: a `Block` is made
+/// on every step of a scan and held across the engine's awaits, and one grown
+/// by a field to carry this ran a full scan over a store in cache at 0.89x of
+/// its rate, where no scan step reads it. Beside it, the same scan ran at
+/// 0.97x, and a second copy of the build before it at 0.98x.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct Summary {
+    /// Each restart's eight bytes, big-endian, then the shared prefix.
+    bytes: Box<[u8]>,
+    /// How many restarts it has eight bytes for: every one, or none for a
+    /// block with no entries, which no seek searches.
+    restarts: usize,
+    /// The length of the block it was made from, which a seek given both
+    /// checks.
+    block_len: usize,
+}
+
+impl Summary {
+    /// Summarizes `block`'s restart keys.
+    ///
+    /// Reads every restart entry, so it refuses one that does not store its
+    /// key whole, or whose key is too short to be an internal key, as a seek
+    /// does — but whichever it is, where a seek refuses only the ones its
+    /// search compares.
+    pub fn new(block: &Block<'_>) -> Result<Summary> {
+        let parts = parts_of(block);
+        let block_len = block.data.len();
+        if parts.entries.is_empty() {
+            return Ok(Summary {
+                bytes: Box::default(),
+                restarts: 0,
+                block_len,
+            });
+        }
+        let first = parts.restart_user_key(0)?;
+        let mut shared = first.len();
+        for i in 1..parts.num_restarts {
+            let user = parts.restart_user_key(i)?;
+            shared = first[..shared]
+                .iter()
+                .zip(user)
+                .take_while(|(a, b)| a == b)
+                .count();
+        }
+        let mut bytes = Vec::with_capacity(8 * parts.num_restarts + shared);
+        for i in 0..parts.num_restarts {
+            let word = abbreviate(parts.restart_user_key(i)?, shared);
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        bytes.extend_from_slice(&first[..shared]);
+        Ok(Summary {
+            bytes: bytes.into_boxed_slice(),
+            restarts: parts.num_restarts,
+            block_len,
+        })
+    }
+
+    /// Itself, once it is known to be `block`'s.
+    ///
+    /// # Panics
+    /// If it was made from a block of another length. That is a caller
+    /// pairing one block with another's summary, which would answer seeks
+    /// wrongly rather than fail.
+    fn of(&self, block: &Block<'_>) -> &Self {
+        assert_eq!(
+            self.block_len,
+            block.data.len(),
+            "a summary made from another block"
+        );
+        self
+    }
+
+    /// Where the last restart before `target`, a user key, can be.
+    fn narrow(&self, target: &[u8]) -> Narrowed {
+        let (words, prefix) = self.bytes.split_at(8 * self.restarts);
+        if !target.starts_with(prefix) {
+            // The target's user key leaves the prefix, or stops inside it,
+            // so it is before every restart key or past every one.
+            return Narrowed::Decided(if target < prefix {
+                None
+            } else {
+                self.restarts.checked_sub(1)
+            });
+        }
+        let t = abbreviate(target, prefix.len());
+        let (words, _) = words.as_chunks::<8>();
+        let below = words.partition_point(|w| u64::from_be_bytes(*w) < t);
+        let tied = words[below..].partition_point(|w| u64::from_be_bytes(*w) == t);
+        Narrowed::Within(below..below + tied)
+    }
+}
+
+/// The eight bytes of `user` from `at` on, zero-padded, as a big-endian
+/// integer: comparing two of these compares those bytes (see [`Summary`]).
+fn abbreviate(user: &[u8], at: usize) -> u64 {
+    let rest = user.get(at..).unwrap_or_default();
+    let take = rest.len().min(8);
+    let mut word = [0u8; 8];
+    word[..take].copy_from_slice(&rest[..take]);
+    u64::from_be_bytes(word)
+}
+
+/// What a summary says about where the last restart before a target is.
+#[derive(Debug, PartialEq, Eq)]
+enum Narrowed {
+    /// That one, or none: the target's user key left the restart keys'
+    /// shared prefix, so their order against it is known without them.
+    Decided(Option<usize>),
+    /// Somewhere among these restarts, the ones whose eight bytes tie with
+    /// the target's: every restart before them is before the target and
+    /// every one after them past it.
+    Within(Range<usize>),
+}
+
+/// The last restart point whose key is before `target` — at or before it,
+/// unless `strict` — or `None` when the first one's is not.
+///
+/// Searches the summary's eight bytes if there is one and the restart keys
+/// otherwise, and compares restart keys only where the summary ties.
+fn last_restart(
+    parts: &Parts<'_>,
+    summary: Option<&Summary>,
+    target: &[u8],
+    strict: bool,
+) -> Result<Option<usize>> {
+    let (mut lo, mut hi) = match summary {
+        Some(summary) => match summary.narrow(key::split_encoded(target)?.0) {
+            Narrowed::Decided(last) => return Ok(last),
+            Narrowed::Within(range) => (range.start, range.end),
+        },
+        None => (0, parts.num_restarts),
+    };
+    // Every restart before `lo` is before the target, and none from `hi` on.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let order = key::compare(parts.restart_key(mid)?, target)?;
+        if order.is_lt() || (order.is_eq() && !strict) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo.checked_sub(1))
 }
 
 /// A position within a block, able to seek and to step either way.
@@ -457,6 +640,28 @@ impl Cursor {
     ///
     /// Becomes invalid when every key in the block is smaller.
     pub fn seek_ge(&mut self, block: &Block<'_>, target: &[u8]) -> Result<()> {
+        self.seek_ge_by(block, None, target)
+    }
+
+    /// The same, searching `summary` rather than the restart keys.
+    ///
+    /// # Panics
+    /// If `summary` was made from another block (see [`Summary`]).
+    pub fn seek_ge_summarized(
+        &mut self,
+        block: &Block<'_>,
+        summary: &Summary,
+        target: &[u8],
+    ) -> Result<()> {
+        self.seek_ge_by(block, Some(summary.of(block)), target)
+    }
+
+    fn seek_ge_by(
+        &mut self,
+        block: &Block<'_>,
+        summary: Option<&Summary>,
+        target: &[u8],
+    ) -> Result<()> {
         self.forget();
         let parts = parts_of(block);
         if parts.entries.is_empty() {
@@ -472,20 +677,13 @@ impl Cursor {
         // 0, which is also the right place to start: the answer is then the
         // block's very first entry.
         //
-        // `is_le` rather than `is_lt` is therefore a speed choice, not a
-        // correctness one, and no test pins it: with `is_lt` a restart whose
-        // key equals the target starts the scan one interval earlier and the
-        // forward scan below still arrives at the same entry. The direction
-        // that would be wrong is starting late, and that is pinned.
-        let (mut lo, mut hi) = (0usize, parts.num_restarts - 1);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if key::compare(parts.restart_key(mid)?, target)?.is_le() {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
+        // At or before, rather than strictly before, is therefore a speed
+        // choice, not a correctness one, and no test pins it: strictly, a
+        // restart whose key equals the target starts the scan one interval
+        // earlier and the forward scan below still arrives at the same entry.
+        // The direction that would be wrong is starting late, and that is
+        // pinned.
+        let lo = last_restart(&parts, summary, target, false)?.unwrap_or(0);
 
         self.place(&parts, parts.restart_offset(lo)?, false)?;
         while key::compare(&self.key, target)?.is_lt() {
@@ -510,29 +708,45 @@ impl Cursor {
     /// The cursor and what it keeps end the same as the two calls left them,
     /// so a step either way after it is unchanged.
     pub fn seek_lt(&mut self, block: &Block<'_>, target: &[u8]) -> Result<()> {
+        self.seek_lt_by(block, None, target)
+    }
+
+    /// The same, searching `summary` rather than the restart keys.
+    ///
+    /// # Panics
+    /// If `summary` was made from another block (see [`Summary`]).
+    pub fn seek_lt_summarized(
+        &mut self,
+        block: &Block<'_>,
+        summary: &Summary,
+        target: &[u8],
+    ) -> Result<()> {
+        self.seek_lt_by(block, Some(summary.of(block)), target)
+    }
+
+    fn seek_lt_by(
+        &mut self,
+        block: &Block<'_>,
+        summary: Option<&Summary>,
+        target: &[u8],
+    ) -> Result<()> {
         let parts = parts_of(block);
-        if parts.entries.is_empty() || !key::compare(parts.restart_key(0)?, target)?.is_lt() {
+        // The last restart whose key is strictly before the target. Unlike in
+        // `seek_ge`, strictly is correctness here: a restart whose key equals
+        // the target has nothing before it in its interval, and the answer is
+        // the last entry of the interval before. It is the restart a step
+        // back from the first entry at or past the target would rescan from.
+        let lo = if parts.entries.is_empty() {
+            None
+        } else {
+            last_restart(&parts, summary, target, true)?
+        };
+        let Some(lo) = lo else {
             // No entry at all, or even the first is at or past the target.
             self.forget();
             self.valid = false;
             return Ok(());
-        }
-
-        // The last restart whose key is strictly before the target. Unlike
-        // `seek_ge`'s `is_le`, `is_lt` is correctness here: a restart whose
-        // key equals the target has nothing before it in its interval, and
-        // the answer is the last entry of the interval before. It is the
-        // restart a step back from the first entry at or past the target
-        // would rescan from.
-        let (mut lo, mut hi) = (0usize, parts.num_restarts - 1);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if key::compare(parts.restart_key(mid)?, target)?.is_lt() {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
+        };
 
         #[cfg(test)]
         {
@@ -627,9 +841,29 @@ impl DataCursor {
         self.inner.seek_ge(block, target)
     }
 
+    /// The same, searching `summary` rather than the restart keys.
+    pub fn seek_ge_summarized(
+        &mut self,
+        block: &Block<'_>,
+        summary: &Summary,
+        target: &[u8],
+    ) -> Result<()> {
+        self.inner.seek_ge_summarized(block, summary, target)
+    }
+
     /// Positions on the last entry before `target`.
     pub fn seek_lt(&mut self, block: &Block<'_>, target: &[u8]) -> Result<()> {
         self.inner.seek_lt(block, target)
+    }
+
+    /// The same, searching `summary` rather than the restart keys.
+    pub fn seek_lt_summarized(
+        &mut self,
+        block: &Block<'_>,
+        summary: &Summary,
+        target: &[u8],
+    ) -> Result<()> {
+        self.inner.seek_lt_summarized(block, summary, target)
     }
 }
 
@@ -673,6 +907,22 @@ mod tests {
             c.next(block).expect("next");
         }
         out
+    }
+
+    /// A seek either way, through `summary` when there is one.
+    fn seek(
+        c: &mut Cursor,
+        block: &Block<'_>,
+        summary: Option<&Summary>,
+        target: &[u8],
+        ge: bool,
+    ) -> Result<()> {
+        match (summary, ge) {
+            (None, true) => c.seek_ge(block, target),
+            (None, false) => c.seek_lt(block, target),
+            (Some(summary), true) => c.seek_ge_summarized(block, summary, target),
+            (Some(summary), false) => c.seek_lt_summarized(block, summary, target),
+        }
     }
 
     /// Every entry in the block, read backwards with the cursor.
@@ -750,16 +1000,21 @@ mod tests {
             probes.push(crate::key::encode(u, 0, Kind::Set));
         }
 
-        for interval in [1usize, 2, 3, 16] {
+        for (interval, summarized) in [1usize, 2, 3, 16]
+            .into_iter()
+            .flat_map(|i| [(i, false), (i, true)])
+        {
             let bytes = build(&keys, interval, false);
             let block = Block::new(&bytes).expect("block");
+            let made = Summary::new(&block).expect("summary");
+            let summary = summarized.then_some(&made);
 
             for probe in &probes {
                 let want_ge = keys
                     .iter()
                     .position(|k| crate::key::compare(k, probe).expect("compare").is_ge());
                 let mut c = Cursor::new();
-                c.seek_ge(&block, probe).expect("seek_ge");
+                seek(&mut c, &block, summary, probe, true).expect("seek_ge");
                 match want_ge {
                     Some(i) => {
                         assert!(c.is_valid(), "seek_ge should land, interval {interval}");
@@ -775,7 +1030,7 @@ mod tests {
                     .iter()
                     .rposition(|k| crate::key::compare(k, probe).expect("compare").is_lt());
                 let mut c = Cursor::new();
-                c.seek_lt(&block, probe).expect("seek_lt");
+                seek(&mut c, &block, summary, probe, false).expect("seek_lt");
                 match want_lt {
                     Some(i) => {
                         assert!(c.is_valid(), "seek_lt should land, interval {interval}");
@@ -870,11 +1125,12 @@ mod tests {
                     let (bytes, other_bytes) = (block_of(&keys), block_of(&others));
                     let block = Block::new(&bytes).expect("block");
                     let other = Block::new(&other_bytes).expect("block");
+                    let summary = Summary::new(&block).expect("summary");
                     for (p, probe) in probes.iter().enumerate() {
-                        for reused in [false, true] {
+                        for (reused, summarized) in [(false, false), (true, false), (false, true)] {
                             let what = format!(
                                 "{n} keys, interval {interval}, same prefix {same_prefix}, \
-                                 probe {p}, reused {reused}"
+                                 probe {p}, reused {reused}, summarized {summarized}"
                             );
                             let mut want = Cursor::new();
                             by_steps(&mut want, &block, probe);
@@ -883,7 +1139,14 @@ mod tests {
                                 got.last(&other).expect("last");
                             }
                             let rescans = got.rescans;
-                            got.seek_lt(&block, probe).expect("seek_lt");
+                            seek(
+                                &mut got,
+                                &block,
+                                summarized.then_some(&summary),
+                                probe,
+                                false,
+                            )
+                            .expect("seek_lt");
                             assert_eq!(at(&got, &block), at(&want, &block), "{what}");
                             assert_eq!(kept(&got), kept(&want), "kept, {what}");
                             assert_eq!(got.rescans - rescans, want.rescans, "rescans, {what}");
@@ -1004,13 +1267,15 @@ mod tests {
             .collect();
         let walk = "lpppnppnnpppppnpfnnnnnpppnnnnnnnnnpppppppppspppnppplnnppp";
         for interval in [1usize, 2, 3, 4, 16] {
-            for same_prefix in [false, true] {
+            for (same_prefix, summarized) in [(false, false), (true, false), (false, true)] {
                 let mut b = BlockBuilder::new(interval);
                 for (k, v) in keys.iter().zip(&values) {
                     b.add(k, v, usize::MAX, None, same_prefix);
                 }
                 let bytes = b.finish().to_vec();
                 let block = Block::new(&bytes).expect("block");
+                let made = Summary::new(&block).expect("summary");
+                let summary = summarized.then_some(&made);
                 let mut c = Cursor::new();
                 let mut at: Option<usize> = None;
                 for (step, m) in walk.chars().enumerate() {
@@ -1024,7 +1289,7 @@ mod tests {
                             at = Some(0);
                         }
                         's' => {
-                            c.seek_ge(&block, &keys[11]).expect("seek_ge");
+                            seek(&mut c, &block, summary, &keys[11], true).expect("seek_ge");
                             at = Some(11);
                         }
                         'n' => {
@@ -1037,7 +1302,8 @@ mod tests {
                         }
                         _ => unreachable!(),
                     }
-                    let why = format!("step {step} ({m}), interval {interval}");
+                    let why =
+                        format!("step {step} ({m}), interval {interval}, summarized {summarized}");
                     match at {
                         Some(i) => {
                             assert!(c.is_valid(), "{why}");
@@ -1238,5 +1504,204 @@ mod tests {
             .first(&block)
             .expect_err("an entry past the end");
         assert!(matches!(err, Error::Truncated { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn a_summary_keeps_eight_bytes_after_the_prefix_restart_keys_share() {
+        // A restart at every entry, so every key is summarized.
+        let users: &[&[u8]] = &[b"pre/a", b"pre/abcdefgh1", b"pre/abcdefgh2", b"pre/b"];
+        let keys = internal(users);
+        let bytes = build(&keys, 1, false);
+        let block = Block::new(&bytes).expect("block");
+        let summary = Summary::new(&block).expect("summary");
+        let (words, prefix) = summary.bytes.split_at(8 * users.len());
+        assert_eq!(prefix, b"pre/");
+        assert_eq!(
+            words,
+            b"a\0\0\0\0\0\0\0abcdefghabcdefghb\0\0\0\0\0\0\0".as_slice()
+        );
+
+        let narrow = |user: &[u8]| summary.narrow(user);
+        // Leaving the prefix decides it, either way, and so does stopping
+        // inside it.
+        assert_eq!(narrow(b"pra"), Narrowed::Decided(None));
+        assert_eq!(narrow(b"pre"), Narrowed::Decided(None));
+        assert_eq!(narrow(b""), Narrowed::Decided(None));
+        assert_eq!(narrow(b"prf"), Narrowed::Decided(Some(3)));
+        // Between two restarts' eight bytes: no restart key to compare.
+        assert_eq!(narrow(b"pre/aa"), Narrowed::Within(1..1));
+        assert_eq!(narrow(b"pre/c"), Narrowed::Within(4..4));
+        assert_eq!(narrow(b"pre/"), Narrowed::Within(0..0));
+        // Ties: the two keys alike for eight bytes, and a key that pads to
+        // what a shorter one does.
+        assert_eq!(narrow(b"pre/abcdefgh"), Narrowed::Within(1..3));
+        assert_eq!(narrow(b"pre/abcdefgh15"), Narrowed::Within(1..3));
+        assert_eq!(narrow(b"pre/a\0"), Narrowed::Within(0..1));
+    }
+
+    #[test]
+    fn a_summary_answers_as_the_restart_keys_do() {
+        // Blocks built to land where the summary's eight bytes see least:
+        // keys sharing long prefixes, ending inside the eight bytes or at
+        // their edge, differing only in trailing zero bytes (which pad as
+        // nothing does), and several versions of one user key, which tie at
+        // every byte. Each seek is checked against the key list, through the
+        // restart keys and through the summary, and so is a step either way
+        // from where it lands.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let alphabet = [0u8, 1, b'a', b'b', 0xff];
+        let (mut decided, mut between, mut tied) = (0usize, 0usize, 0usize);
+        for round in 0..400 {
+            let stem: Vec<u8> = (0..next(21)).map(|_| b'a' + next(3) as u8).collect();
+            let mut users: Vec<Vec<u8>> = (0..1 + next(60))
+                .map(|_| {
+                    let mut u = stem.clone();
+                    u.extend((0..next(13)).map(|_| alphabet[next(5) as usize]));
+                    u
+                })
+                .collect();
+            users.sort();
+            users.dedup();
+            let mut keys = Vec::new();
+            for u in &users {
+                for v in 0..1 + next(3) {
+                    keys.push(crate::key::encode(u, 100 - v * 7, Kind::Set));
+                }
+            }
+            let interval = [1usize, 2, 3, 16][next(4) as usize];
+            let bytes = build(&keys, interval, round % 2 == 0);
+            let block = Block::new(&bytes).expect("block");
+            let summary = Summary::new(&block).expect("summary");
+
+            let mut probes: Vec<Vec<u8>> = vec![Vec::new(), stem.clone()];
+            if let Some((_, cut)) = stem.split_last() {
+                probes.push(cut.to_vec());
+            }
+            for u in &users {
+                probes.push(u.clone());
+                let mut longer = u.clone();
+                longer.push(0);
+                probes.push(longer);
+                if let Some((last, cut)) = u.split_last() {
+                    probes.push(cut.to_vec());
+                    let mut bumped = u.clone();
+                    *bumped.last_mut().expect("not empty") = last.wrapping_add(1);
+                    probes.push(bumped);
+                }
+            }
+            let mut targets = Vec::new();
+            for user in &probes {
+                match summary.narrow(user) {
+                    Narrowed::Decided(_) => decided += 1,
+                    Narrowed::Within(range) if range.is_empty() => between += 1,
+                    Narrowed::Within(..) => tied += 1,
+                }
+                targets.push(crate::key::search_key(user));
+                targets.push(crate::key::encode(user, 0, Kind::Set));
+                targets.push(crate::key::encode(user, 96, Kind::Set));
+            }
+
+            for target in &targets {
+                let ge = keys
+                    .iter()
+                    .position(|k| crate::key::compare(k, target).expect("compare").is_ge());
+                let lt = keys
+                    .iter()
+                    .rposition(|k| crate::key::compare(k, target).expect("compare").is_lt());
+                for (want, forward) in [(ge, true), (lt, false)] {
+                    for summary in [None, Some(&summary)] {
+                        let what = format!(
+                            "round {round}, interval {interval}, target {target:?}, \
+                             seek_ge {forward}, summarized {}",
+                            summary.is_some()
+                        );
+                        let mut c = Cursor::new();
+                        seek(&mut c, &block, summary, target, forward).expect("seek");
+                        let Some(i) = want else {
+                            assert!(!c.is_valid(), "{what}");
+                            continue;
+                        };
+                        assert_eq!(c.key(), &keys[i][..], "{what}");
+                        let mut back = c.clone();
+                        c.next(&block).expect("next");
+                        let after = keys.get(i + 1).map(|k| &k[..]);
+                        assert_eq!(c.is_valid().then(|| c.key()), after, "{what}");
+                        back.prev(&block).expect("prev");
+                        let before = i.checked_sub(1).map(|j| &keys[j][..]);
+                        assert_eq!(back.is_valid().then(|| back.key()), before, "{what}");
+                    }
+                }
+            }
+        }
+        // Each way the summary can answer was asked for, and often.
+        assert!(
+            decided > 1000 && between > 1000 && tied > 1000,
+            "decided {decided}, between {between}, tied {tied}"
+        );
+    }
+
+    #[test]
+    fn a_summary_refuses_a_restart_entry_that_claims_a_shared_prefix() {
+        // What a seek refuses when its search compares the entry, a summary
+        // refuses when it is made, since it reads every restart entry.
+        let (a, b, c) = (
+            key::encode(b"a", 7, Kind::Set),
+            key::encode(b"b", 7, Kind::Set),
+            key::encode(b"c", 7, Kind::Set),
+        );
+        let mut entries = entry(0, a.len() as u8, 0, &a);
+        let second = entries.len();
+        entries.extend_from_slice(&entry(2, b.len() as u8, 0, &b));
+        let third = entries.len();
+        entries.extend_from_slice(&entry(0, c.len() as u8, 0, &c));
+        let data = raw(&entries, &[0, second as u32, third as u32]);
+        let block = Block::new(&data).expect("a block");
+        let err = Summary::new(&block).expect_err("a restart key that is not whole");
+        assert!(
+            format!("{err}").contains("a restart entry stores its key whole"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_summary_refuses_a_restart_key_too_short_to_be_an_internal_key() {
+        let data = raw(&entry(0, 3, 0, b"abc"), &[0]);
+        let block = Block::new(&data).expect("a block");
+        let err = Summary::new(&block).expect_err("a three-byte internal key");
+        assert!(matches!(err, Error::Truncated { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn a_block_with_no_entries_is_summarized_as_nothing() {
+        let data = raw(&[], &[0]);
+        let block = Block::new(&data).expect("a restart array and nothing else");
+        let summary = Summary::new(&block).expect("summary");
+        let target = key::search_key(b"a");
+        let mut c = Cursor::new();
+        c.seek_ge_summarized(&block, &summary, &target)
+            .expect("seek_ge");
+        assert!(!c.is_valid(), "seek_ge");
+        c.seek_lt_summarized(&block, &summary, &target)
+            .expect("seek_lt");
+        assert!(!c.is_valid(), "seek_lt");
+    }
+
+    #[test]
+    #[should_panic(expected = "a summary made from another block")]
+    fn a_seek_refuses_a_summary_of_another_block() {
+        let one = build(&numbered(20), 4, false);
+        let other = build(&numbered(21), 4, false);
+        let summary = Summary::new(&Block::new(&other).expect("block")).expect("summary");
+        let _ = Cursor::new().seek_ge_summarized(
+            &Block::new(&one).expect("block"),
+            &summary,
+            &key::search_key(b"k"),
+        );
     }
 }

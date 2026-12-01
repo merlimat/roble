@@ -27,6 +27,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use roble_format::block::restart::Summary;
 use roble_format::block::{Block, decode_fetched};
 use roble_format::filter::Filter;
 use roble_format::sst::{Metaindex, Properties, index_entries_of};
@@ -68,6 +69,10 @@ fn walk(bytes: &[u8], ops: &[u8]) {
         let _ = props.num_data_blocks();
     }
 
+    // A summary of the restart keys, when they allow one, for the seeks
+    // below to search instead of the keys whenever an op's fourth bit is set.
+    let summary = Summary::new(&block).ok();
+
     // Cursor operations, stopping at the first error: a cursor that has
     // refused a block is not stepped again by any caller.
     let mut cursor = block.data_cursor(FORMATS[ops.len() % FORMATS.len()]);
@@ -76,13 +81,16 @@ fn walk(bytes: &[u8], ops: &[u8]) {
         // sharing prefixes with what is stored.
         let at = (op as usize >> 3) * 7 % bytes.len();
         let target = &bytes[at..bytes.len().min(at + 24)];
-        let r = match op & 7 {
-            0 => cursor.first(&block),
-            1 => cursor.last(&block),
-            2 | 6 => cursor.next(&block),
-            3 | 7 => cursor.prev(&block),
-            4 => cursor.seek_ge(&block, target),
-            _ => cursor.seek_lt(&block, target),
+        let summary = summary.as_ref().filter(|_| op & 8 != 0);
+        let r = match (op & 7, summary) {
+            (0, _) => cursor.first(&block),
+            (1, _) => cursor.last(&block),
+            (2 | 6, _) => cursor.next(&block),
+            (3 | 7, _) => cursor.prev(&block),
+            (4, None) => cursor.seek_ge(&block, target),
+            (4, Some(s)) => cursor.seek_ge_summarized(&block, s, target),
+            (_, None) => cursor.seek_lt(&block, target),
+            (_, Some(s)) => cursor.seek_lt_summarized(&block, s, target),
         };
         if r.is_err() {
             return;

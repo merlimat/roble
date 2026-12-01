@@ -44,6 +44,7 @@ use roble_format::{FOOTER_LEN, Footer};
 
 use roble_format::block::restart::DataCursor;
 
+use crate::cache::HeldBlock;
 use crate::env::{Disk, read_exact, read_tail};
 use crate::error::{Error, Result};
 
@@ -231,9 +232,9 @@ impl<D: Disk> OpenTable<D> {
         }
 
         let filter = match metaindex.filter {
-            Some(h) => {
-                Some(fetch(&disk, metrics.as_deref(), within(h, size)?, footer.checksum).await?)
-            }
+            Some(h) => Some(Rc::new(
+                fetch(&disk, metrics.as_deref(), within(h, size)?, footer.checksum).await?,
+            )),
             None => None,
         };
         let tombstones = match metaindex.range_del {
@@ -367,7 +368,7 @@ impl<D: Disk> OpenTable<D> {
         ahead: usize,
         back: bool,
         caching: Caching,
-    ) -> Result<Rc<Vec<u8>>> {
+    ) -> Result<Rc<HeldBlock>> {
         let handle = self.index[at].handle;
         if let Some(held) = self.blocks.get(self.file_num, handle.offset) {
             self.looked(caching, crate::metrics::BLOCK_HIT);
@@ -383,18 +384,20 @@ impl<D: Disk> OpenTable<D> {
             Caching::Discard => (at, at),
         };
         if first == last {
-            let bytes = fetch(
-                &self.disk,
-                self.metrics.as_deref(),
-                handle,
-                self.footer.checksum,
-            )
-            .await?;
+            let block = Rc::new(HeldBlock::new(
+                fetch(
+                    &self.disk,
+                    self.metrics.as_deref(),
+                    handle,
+                    self.footer.checksum,
+                )
+                .await?,
+            ));
             if caching == Caching::Keep {
                 self.blocks
-                    .hold(self.file_num, handle.offset, Rc::clone(&bytes));
+                    .hold(self.file_num, handle.offset, Rc::clone(&block));
             }
-            return Ok(bytes);
+            return Ok(block);
         }
 
         let from = self.index[first].handle;
@@ -418,12 +421,12 @@ impl<D: Disk> OpenTable<D> {
             let h = self.index[i].handle;
             let start = usize::try_from(h.offset - from.offset).expect("inside the window");
             let stop = start + usize::try_from(h.span_len()).expect("a block that was read");
-            let block = Rc::new(
+            let block = Rc::new(HeldBlock::new(
                 match decode_fetched(&raw[start..stop], h.offset, self.footer.checksum)? {
                     Decoded::Borrowed(b) => b.to_vec(),
                     Decoded::Owned(v) => v,
                 },
-            );
+            ));
             if i == at {
                 wanted = Some(Rc::clone(&block));
             }
@@ -432,24 +435,26 @@ impl<D: Disk> OpenTable<D> {
         Ok(wanted.expect("the block the window was asked for"))
     }
 
-    async fn block(&self, handle: BlockHandle, caching: Caching) -> Result<Rc<Vec<u8>>> {
+    async fn block(&self, handle: BlockHandle, caching: Caching) -> Result<Rc<HeldBlock>> {
         if let Some(held) = self.blocks.get(self.file_num, handle.offset) {
             self.looked(caching, crate::metrics::BLOCK_HIT);
             return Ok(held);
         }
         self.looked(caching, crate::metrics::BLOCK_MISS);
-        let bytes = fetch(
-            &self.disk,
-            self.metrics.as_deref(),
-            handle,
-            self.footer.checksum,
-        )
-        .await?;
+        let block = Rc::new(HeldBlock::new(
+            fetch(
+                &self.disk,
+                self.metrics.as_deref(),
+                handle,
+                self.footer.checksum,
+            )
+            .await?,
+        ));
         if caching == Caching::Keep {
             self.blocks
-                .hold(self.file_num, handle.offset, Rc::clone(&bytes));
+                .hold(self.file_num, handle.offset, Rc::clone(&block));
         }
-        Ok(bytes)
+        Ok(block)
     }
 
     /// Counts a cache lookup, unless it was a compaction's.
@@ -517,13 +522,13 @@ impl<D: Disk> OpenTable<D> {
     ) -> Result<bool> {
         let start = first_block_at_or_after(&self.index, target)?;
         for entry in &self.index[start..] {
-            let bytes = self.block(entry.handle, Caching::Keep).await?;
-            let block = Block::new(&bytes)?;
+            let held = self.block(entry.handle, Caching::Keep).await?;
+            let (block, summary) = held.searchable()?;
             if !matches!(cursor, Some((format, _)) if *format == self.footer.format) {
                 *cursor = Some((self.footer.format, block.data_cursor(self.footer.format)));
             }
             let (_, cursor) = cursor.as_mut().expect("set just above");
-            cursor.seek_ge(&block, target)?;
+            cursor.seek_ge_summarized(&block, summary, target)?;
             if cursor.is_valid() {
                 self.entry_into(&block, cursor, key, value).await?;
                 return Ok(true);
@@ -662,8 +667,9 @@ impl<D: Disk> OpenTable<D> {
                     self.value_blocks.len()
                 ))
             })?;
-        let bytes = self.block(*block_handle, Caching::Keep).await?;
-        out.extend_from_slice(roble_format::value_block::value_in_block(&bytes, handle)?);
+        let held = self.block(*block_handle, Caching::Keep).await?;
+        let value = roble_format::value_block::value_in_block(held.bytes(), handle)?;
+        out.extend_from_slice(value);
         Ok(())
     }
 }
@@ -701,7 +707,7 @@ async fn fetch<D: Disk>(
     metrics: Option<&crate::metrics::Metrics>,
     handle: BlockHandle,
     checksum: roble_format::ChecksumType,
-) -> Result<Rc<Vec<u8>>> {
+) -> Result<Vec<u8>> {
     let len = usize::try_from(handle.span_len())
         .map_err(|_| Error::Corrupt(format!("block length {} too large", handle.length)))?;
     debug_assert_eq!(len, handle.length as usize + TRAILER_SIZE);
@@ -730,7 +736,7 @@ async fn fetch<D: Disk>(
         }
         Decoded::Owned(decompressed) => decompressed,
     };
-    Ok(Rc::new(block))
+    Ok(block)
 }
 
 /// A position in one table that survives between calls.
@@ -758,8 +764,8 @@ pub struct TableIter<D: Disk> {
     caching: Caching,
     /// Which data block the cursor is in.
     at: usize,
-    /// That block's bytes, once loaded.
-    bytes: Option<Rc<Vec<u8>>>,
+    /// That block, once loaded.
+    bytes: Option<Rc<HeldBlock>>,
     cursor: roble_format::block::restart::DataCursor,
     /// How many bytes the next crossing into a neighbouring block may read,
     /// and which way the last crossing went.
@@ -880,14 +886,14 @@ impl<D: Disk> TableIter<D> {
     /// The entry it is on, with any value-block handle followed.
     pub async fn entry(&self) -> Result<Entry> {
         let bytes = self.bytes.as_ref().expect("positioned").clone();
-        let block = Block::new(&bytes)?;
+        let block = bytes.block()?;
         self.table.entry(&block, &self.cursor).await
     }
 
     /// The value the cursor is on, into a buffer the caller keeps.
     pub async fn value_into(&self, out: &mut Vec<u8>) -> Result<()> {
         let bytes = self.bytes.as_ref().expect("positioned").clone();
-        let block = Block::new(&bytes)?;
+        let block = bytes.block()?;
         self.table.value_into(&block, &self.cursor, out).await
     }
 
@@ -920,11 +926,6 @@ impl<D: Disk> TableIter<D> {
         Ok(())
     }
 
-    /// The block currently loaded.
-    fn block(bytes: &Rc<Vec<u8>>) -> Result<Block<'_>> {
-        Ok(Block::new(bytes)?)
-    }
-
     /// Positions on the table's first entry.
     pub async fn first(&mut self) -> Result<()> {
         if self.table.index.is_empty() {
@@ -932,7 +933,7 @@ impl<D: Disk> TableIter<D> {
         }
         self.load(0).await?;
         let bytes = self.bytes.clone().expect("loaded");
-        self.cursor.first(&Self::block(&bytes)?)?;
+        self.cursor.first(&bytes.block()?)?;
         // A block with no entries would leave the cursor invalid; step on.
         if !self.cursor.is_valid() {
             self.next().await?;
@@ -947,7 +948,7 @@ impl<D: Disk> TableIter<D> {
         }
         self.load(self.table.index.len() - 1).await?;
         let bytes = self.bytes.clone().expect("loaded");
-        self.cursor.last(&Self::block(&bytes)?)?;
+        self.cursor.last(&bytes.block()?)?;
         if !self.cursor.is_valid() {
             self.prev().await?;
         }
@@ -959,7 +960,7 @@ impl<D: Disk> TableIter<D> {
     pub async fn next(&mut self) -> Result<()> {
         if self.cursor.is_valid() {
             let bytes = self.bytes.clone().expect("positioned");
-            self.cursor.next(&Self::block(&bytes)?)?;
+            self.cursor.next(&bytes.block()?)?;
             if self.cursor.is_valid() {
                 return Ok(());
             }
@@ -970,7 +971,7 @@ impl<D: Disk> TableIter<D> {
         while self.at + 1 < self.table.index.len() {
             self.load(self.at + 1).await?;
             let bytes = self.bytes.clone().expect("loaded");
-            self.cursor.first(&Self::block(&bytes)?)?;
+            self.cursor.first(&bytes.block()?)?;
             if self.cursor.is_valid() {
                 return Ok(());
             }
@@ -983,7 +984,7 @@ impl<D: Disk> TableIter<D> {
     pub async fn prev(&mut self) -> Result<()> {
         if self.cursor.is_valid() {
             let bytes = self.bytes.clone().expect("positioned");
-            self.cursor.prev(&Self::block(&bytes)?)?;
+            self.cursor.prev(&bytes.block()?)?;
             if self.cursor.is_valid() {
                 return Ok(());
             }
@@ -991,7 +992,7 @@ impl<D: Disk> TableIter<D> {
         while self.at > 0 {
             self.load(self.at - 1).await?;
             let bytes = self.bytes.clone().expect("loaded");
-            self.cursor.last(&Self::block(&bytes)?)?;
+            self.cursor.last(&bytes.block()?)?;
             if self.cursor.is_valid() {
                 return Ok(());
             }
@@ -1017,7 +1018,8 @@ impl<D: Disk> TableIter<D> {
         }
         self.load(start).await?;
         let bytes = self.bytes.clone().expect("loaded");
-        self.cursor.seek_ge(&Self::block(&bytes)?, target)?;
+        let (block, summary) = bytes.searchable()?;
+        self.cursor.seek_ge_summarized(&block, summary, target)?;
         if !self.cursor.is_valid() {
             // The target fell past this block's last key; the answer, if any,
             // is the next block's first entry.
@@ -1035,7 +1037,8 @@ impl<D: Disk> TableIter<D> {
         let at = start.min(self.table.index.len() - 1);
         self.load(at).await?;
         let bytes = self.bytes.clone().expect("loaded");
-        self.cursor.seek_lt(&Self::block(&bytes)?, target)?;
+        let (block, summary) = bytes.searchable()?;
+        self.cursor.seek_lt_summarized(&block, summary, target)?;
         if !self.cursor.is_valid() {
             // Every key in this block is at or past the target; the answer is
             // the previous block's last entry.
