@@ -41,6 +41,11 @@
 //!   that depends on the output level, and getting it wrong resurrects
 //!   deleted keys, so it asks the version rather than guessing from the
 //!   level number.
+//! - **A whole table a range deletion above it hides**, without reading it
+//!   ([`Db::drop_hidden`]). Every key in it is one the rule above would drop,
+//!   and the deletion stays where it is, in a table of a level above, so it
+//!   goes on hiding whatever is below. For the same reason as the first rule,
+//!   a scan or a snapshot open from before goes on reading the table.
 //!
 //! What is deliberately **not** dropped yet: a range tombstone itself, which
 //! could go once nothing below its range survives, and which stays instead.
@@ -242,7 +247,7 @@ impl<F: Fs> Db<F> {
         // after every write — but it does mean the files are on disk while
         // another change can be underway, which is what `writing` is for.
         let mut new_tables = Vec::new();
-        let mut written: Vec<(u64, u64)> = Vec::new();
+        let mut written: Vec<(u64, u64, Vec<Tombstone>)> = Vec::new();
         let mut writing = self.pending().writing();
         // The output the merge is part way through: its number, its file, and
         // how much of it is on disk. `None` until the first chunk of one
@@ -270,9 +275,9 @@ impl<F: Fs> Db<F> {
                     let (_, disk, at) = open.as_mut().expect("just opened above");
                     self.append_table(disk, at, bytes).await?
                 };
-                if let Some((bounds, entries)) = last {
+                if let Some((mut bounds, entries)) = last {
                     let (file_num, disk, size) = open.take().expect("open, and the last of it");
-                    written.push((file_num, entries));
+                    written.push((file_num, entries, bounds.take_deletions()));
                     let mut new_table = bounds.into_new_table(output_level, file_num)?;
                     new_table.size = size;
                     self.store.metrics.compaction_tables[1].add(1);
@@ -316,25 +321,97 @@ impl<F: Fs> Db<F> {
         // The one-way door, in the same place a flush puts it: before this
         // the output is a file nothing refers to and the inputs are still the
         // database's.
-        let manifest_bytes = self.append_version_edit(&edit, &change).await?;
-        self.apply_edit(&edit)?;
-        // More may be worth compacting now, and whoever asked to be told is
-        // told here rather than waiting for the next flush (§9).
-        let _ = self.version_changed();
-        if manifest_bytes >= self.max_manifest_bytes() {
-            let _ = self.rotate_inner(&change).await;
-        }
-        let _ = self.sweep(&change).await;
-        self.store.metrics.saw_version(&self.version_set().version);
-        self.measure_disk().await;
-        self.store.metrics.compactions.add(1);
-        self.saw_debt();
-        for (file_num, entries) in written {
+        self.installed(&edit, &change).await?;
+        for (file_num, entries, deletions) in written {
             self.saw_table_entries(file_num, entries);
+            self.saw_table_deletions(file_num, &deletions);
         }
         self.recount_records();
 
         Ok(edit.new_tables.iter().map(|t| t.file_num).collect())
+    }
+
+    /// Drops the tables a range deletion above them hides entirely, without
+    /// reading or writing them, and says how many went: Pebble's delete-only
+    /// compaction (`crate::pick::hidden`).
+    ///
+    /// Accounted for as [`Db::run`] accounts for a merge, since it is a
+    /// compaction like one: an edit that only deletes. A failure is counted
+    /// and said, and leaves the merge task waiting for the version to move
+    /// rather than asking again at once.
+    #[doc(hidden)]
+    pub async fn drop_hidden(&self) -> Result<usize> {
+        self.writable()?;
+        let result = self
+            .store
+            .metrics
+            .compaction_errors
+            .saw(self.drop_hidden_inner().await);
+        if let Err(e) = &result {
+            tracing::warn!(
+                store = %self.store.dir.display(),
+                error = %e,
+                "dropping the tables a range deletion hides failed"
+            );
+            self.saw_compaction_failure();
+        }
+        result
+    }
+
+    /// The drop proper, all of it under the permit.
+    ///
+    /// Nothing is merged, so there is no long part to let the permit go
+    /// for; and holding it from the version read to the edit is what makes
+    /// a claim unnecessary. A merge planned from now on needs the permit to
+    /// claim its inputs and so waits, and one already underway has its
+    /// inputs claimed, which the drop leaves alone.
+    async fn drop_hidden_inner(&self) -> Result<usize> {
+        let change = self.changes().begin().await;
+        let hidden = self.hidden_tables()?;
+        if hidden.is_empty() {
+            return Ok(0);
+        }
+        self.recording()?;
+        let _timer = self.store.metrics.compaction.start();
+        let edit = VersionEdit {
+            comparer_name: None,
+            min_unflushed_log_num: None,
+            obsolete_prev_log_num: None,
+            next_file_num: None,
+            last_seq_num: Some(self.last_seq_num()),
+            deleted_tables: hidden,
+            new_tables: Vec::new(),
+        };
+        self.installed(&edit, &change).await?;
+        let dropped = edit.deleted_tables.len();
+        self.store.metrics.compaction_dropped.add(dropped as u64);
+        self.recount_records();
+        Ok(dropped)
+    }
+
+    /// Makes a compaction's `edit` durable and the version's, and does what
+    /// follows every one: tells whoever waits for work, rotates a MANIFEST
+    /// grown past its limit, sweeps what the edit retired, and restates the
+    /// metrics a new version moves.
+    async fn installed(
+        &self,
+        edit: &VersionEdit,
+        change: &crate::change::Change<'_>,
+    ) -> Result<()> {
+        let manifest_bytes = self.append_version_edit(edit, change).await?;
+        self.apply_edit(edit)?;
+        // More may be worth compacting now, and whoever asked to be told is
+        // told here rather than waiting for the next flush (§9).
+        let _ = self.version_changed();
+        if manifest_bytes >= self.max_manifest_bytes() {
+            let _ = self.rotate_inner(change).await;
+        }
+        let _ = self.sweep(change).await;
+        self.store.metrics.saw_version(&self.version_set().version);
+        self.measure_disk().await;
+        self.store.metrics.compactions.add(1);
+        self.saw_debt();
+        Ok(())
     }
 
     /// The tables a compaction reads, and the key ranges below it.
@@ -739,17 +816,7 @@ impl Output {
             };
             self.writer
                 .add_range_deletion(&clipped.start, &clipped.end, clipped.seq_num)?;
-            self.bounds.saw_seq(clipped.seq_num);
-            self.bounds.saw_key(&key::encode(
-                &clipped.start,
-                clipped.seq_num,
-                key::Kind::RangeDelete,
-            ))?;
-            self.bounds.saw_key(&key::encode(
-                &clipped.end,
-                key::SEQ_NUM_MAX,
-                key::Kind::RangeDelete,
-            ))?;
+            self.bounds.saw_range_deletion(&clipped)?;
             wrote = true;
         }
         if !wrote {

@@ -32,6 +32,10 @@
 //! function of the version alone, and two stores given the same version pick
 //! the same compaction.
 //!
+//! **What it drops whole** ([`hidden`]) turns as well on the range deletions
+//! the store has learned of its tables, from the ones it wrote and the ones
+//! it opened. That is a function of the store's history, and replays with it.
+//!
 //! **What runs it.** A flush, through [`Db::maybe_compact`]: a flush is
 //! what fills L0, so it is where the store notices it has too much in it.
 //! That waited on the cooperative execution of `crate::work`, because a
@@ -48,7 +52,10 @@
 //! practice and unprovable in principle, and this is the one component whose
 //! whole job is to make the same decision twice.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use roble_format::manifest::NUM_LEVELS;
+use roble_format::rangedel::Tombstone;
 
 use crate::env::Fs;
 use crate::error::Result;
@@ -249,13 +256,19 @@ impl<F: Fs> Db<F> {
         self.store.metrics.saw_debt(self.compaction_debt());
     }
 
-    /// Runs the compaction the picker chooses, if there is one.
+    /// Runs the compaction the picker chooses, if there is one, after
+    /// dropping the tables a range deletion hides whole
+    /// ([`Db::drop_hidden`]).
+    ///
+    /// The drop goes first because it costs one edit and reads nothing, and
+    /// a level it empties is a level the picker need not weigh.
     ///
     /// Returns the output tables' file numbers, empty if nothing was worth
     /// compacting or if the merge dropped everything it read.
     #[doc(hidden)]
     pub async fn compact_once(&self) -> Result<Vec<u64>> {
         self.writable()?;
+        self.drop_hidden().await?;
         let Some(plan) = self.plan_picked().await? else {
             return Ok(Vec::new());
         };
@@ -369,4 +382,335 @@ fn overlap(table: &Table, below: &[Table]) -> Result<u64> {
     let from = partition(below, |t| Ok(t.largest_user_key()? < lo))?;
     let to = partition(below, |t| Ok(t.smallest_user_key()? <= hi))?;
     Ok(below[from..to.max(from)].iter().map(|t| t.size).sum())
+}
+
+/// A table's range deletions as the picker weighs them: each stretch of keys
+/// they cover, in key order, with the newest deletion over it.
+///
+/// A range-deletion block holds fragments, and a stretch that several
+/// deletions cover is one fragment per deletion, stacked. Whether a key under
+/// the stretch is deleted turns on the newest of them alone, so that is all
+/// that is kept.
+#[derive(Debug)]
+pub(crate) struct Deletions {
+    stretches: Vec<Stretch>,
+}
+
+/// Keys `start..end`, deleted at `newest` and every sequence number below it.
+#[derive(Debug)]
+struct Stretch {
+    start: Vec<u8>,
+    end: Vec<u8>,
+    newest: u64,
+}
+
+impl Deletions {
+    /// A table's, from its range deletions in the order its block holds them,
+    /// or `None` if it has none.
+    ///
+    /// `None` too if they are not fragments in key order. No table roble or
+    /// Pebble writes holds any other kind, and a table that did is better
+    /// left where it is than reasoned about here.
+    pub(crate) fn of(tombstones: &[Tombstone]) -> Option<Deletions> {
+        let mut stretches: Vec<Stretch> = Vec::new();
+        for t in tombstones {
+            if let Some(last) = stretches.last_mut() {
+                if t.start == last.start && t.end == last.end {
+                    last.newest = last.newest.max(t.seq_num);
+                    continue;
+                }
+                if t.start < last.end {
+                    return None;
+                }
+            }
+            if t.start >= t.end {
+                return None;
+            }
+            stretches.push(Stretch {
+                start: t.start.clone(),
+                end: t.end.clone(),
+                newest: t.seq_num,
+            });
+        }
+        (!stretches.is_empty()).then_some(Deletions { stretches })
+    }
+
+    /// Its stretches in runs of ones that abut, each run with no gap in it.
+    ///
+    /// A table below can lie under a run without lying under any one stretch
+    /// of it, which is how deletions made one after another, each over the
+    /// next stretch of keys, come to meet.
+    fn runs(&self) -> impl Iterator<Item = &[Stretch]> {
+        self.stretches.chunk_by(|a, b| a.end == b.start)
+    }
+}
+
+/// The tables under L0 that a range deletion in a level above them hides
+/// entirely, as `(level, file number)` in level and key order — but none
+/// that `claimed` says a compaction has.
+///
+/// Every key such a table holds is deleted, so no read of the version can
+/// see any of it, and it can leave the version without being read or
+/// rewritten: Pebble's delete-only compaction (`checkDeleteCompactionHints`
+/// in `compaction.go`). The deletions weighed are those the store has learned
+/// of its tables (`known`, [`Deletions`]), from the tables it wrote and the
+/// ones it has opened since it opened, and only those of tables still in
+/// the version, so a deletion that has since moved down weighs from where it
+/// is now.
+///
+/// Two things Pebble checks are not checked here:
+///
+/// - **A snapshot.** Pebble's snapshot is a sequence number, and keeps the
+///   keys it can see by keeping a compaction from dropping them. A roble
+///   snapshot holds the version it was taken on, and the sweep keeps every
+///   table that version names (§5, `crate::obsolete::Pinned`), so a table
+///   this takes out of the current version is still there for any snapshot
+///   that can see into it.
+/// - **The oldest deletion of a run.** Pebble merges a table's abutting
+///   deletions into one and requires a table below to be older than the
+///   oldest of them. Deletions made one after another over the next stretch
+///   of keys each time are the ones that abut, and keys written in between
+///   are newer than the first, so that rule leaves exactly those keys'
+///   tables in place. Here a table has to be older only than the newest
+///   deletion over each stretch its keys lie in ([`hides`]).
+pub(crate) fn hidden(
+    version: &Version,
+    known: &BTreeMap<u64, Deletions>,
+    claimed: impl Fn(u64) -> bool,
+) -> Result<Vec<(u32, u64)>> {
+    let mut found = BTreeSet::new();
+    // The last level holds nothing a deletion in it could hide below.
+    for level in 0..NUM_LEVELS - 1 {
+        for above in version.level(level) {
+            let Some(deletions) = known.get(&above.file_num) else {
+                continue;
+            };
+            for run in deletions.runs() {
+                let (start, end) = (run[0].start.as_slice(), run[run.len() - 1].end.as_slice());
+                // Each level below L0 holds disjoint tables in key order, so
+                // the ones that could lie under the run start at or after its
+                // start, and stop at the first starting at or past its end.
+                for below in level + 1..NUM_LEVELS {
+                    let tables = version.level(below);
+                    let from = partition(tables, |t| Ok(t.smallest_user_key()? < start))?;
+                    for table in &tables[from..] {
+                        if table.smallest_user_key()? >= end {
+                            break;
+                        }
+                        if !claimed(table.file_num) && hides(run, table)? {
+                            found.insert((below, table.file_num));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Whether every key `table` holds lies under `run`, and is older than the
+/// deletion over the stretch it lies in.
+///
+/// Under the run is from its first stretch's start up to but not including
+/// its last one's end, which a table ending at the sentinel there ends
+/// before: its own deletion was cut to end where the run does
+/// ([`Table::largest_is_exclusive`]). The table's own deletions count among
+/// what it holds, through its bounds and its sequence numbers, so a table
+/// that was itself hiding something deeper is dropped only for a deletion
+/// that hides the same keys and is newer.
+fn hides(run: &[Stretch], table: &Table) -> Result<bool> {
+    let lo = table.smallest_user_key()?;
+    let hi = table.largest_user_key()?;
+    let exclusive = table.largest_is_exclusive()?;
+    let (start, end) = (run[0].start.as_slice(), run[run.len() - 1].end.as_slice());
+    if lo < start || hi > end || (hi == end && !exclusive) {
+        return Ok(false);
+    }
+    // The stretches the table's keys lie in: those ending past its first key
+    // and starting at or before its last, or strictly before where its last
+    // bound is the sentinel. A table under none holds nothing to hide.
+    let mut under = false;
+    for s in run.iter().filter(|s| {
+        s.end.as_slice() > lo
+            && (s.start.as_slice() < hi || (s.start.as_slice() == hi && !exclusive))
+    }) {
+        if s.newest <= table.largest_seq_num {
+            return Ok(false);
+        }
+        under = true;
+    }
+    Ok(under)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use roble_format::key::{self, Kind, SEQ_NUM_MAX};
+    use roble_format::manifest::{NewTable, VersionEdit};
+
+    use super::*;
+    use crate::version::{BYTEWISE_COMPARER, VersionSet};
+
+    fn deletion(start: &str, end: &str, seq_num: u64) -> Tombstone {
+        Tombstone {
+            start: start.as_bytes().to_vec(),
+            end: end.as_bytes().to_vec(),
+            seq_num,
+        }
+    }
+
+    /// A table of keys `lo..=hi` at sequence numbers `seqs`, ending at the
+    /// sentinel at `hi` when `sentinel` is set.
+    fn table(file_num: u64, lo: &str, hi: &str, seqs: (u64, u64), sentinel: bool) -> NewTable {
+        NewTable {
+            level: 0,
+            file_num,
+            size: 100,
+            smallest: key::encode(lo.as_bytes(), seqs.1, Kind::Set),
+            largest: if sentinel {
+                key::encode(hi.as_bytes(), SEQ_NUM_MAX, Kind::RangeDelete)
+            } else {
+                key::encode(hi.as_bytes(), seqs.0, Kind::Set)
+            },
+            smallest_seq_num: seqs.0,
+            largest_seq_num: seqs.1,
+            marked_for_compaction: false,
+            creation_time: 0,
+        }
+    }
+
+    /// What the version would hold for `t`.
+    fn meta(t: &NewTable) -> Table {
+        Table {
+            file_num: t.file_num,
+            size: t.size,
+            smallest: t.smallest.clone(),
+            largest: t.largest.clone(),
+            smallest_seq_num: t.smallest_seq_num,
+            largest_seq_num: t.largest_seq_num,
+            marked_for_compaction: false,
+            creation_time: 0,
+        }
+    }
+
+    fn at(level: u32, mut t: NewTable) -> NewTable {
+        t.level = level;
+        t
+    }
+
+    fn version(tables: Vec<NewTable>) -> Version {
+        let mut set = VersionSet {
+            comparer_name: BYTEWISE_COMPARER.to_string(),
+            min_unflushed_log_num: 0,
+            next_file_num: 100,
+            last_seq_num: 1000,
+            version: Rc::new(Version::new()),
+        };
+        set.apply(&VersionEdit {
+            new_tables: tables,
+            ..VersionEdit::default()
+        })
+        .expect("apply");
+        (*set.version).clone()
+    }
+
+    fn deletions(of: &[Tombstone]) -> Deletions {
+        Deletions::of(of).expect("deletions")
+    }
+
+    fn known(of: &[(u64, &[Tombstone])]) -> BTreeMap<u64, Deletions> {
+        of.iter().map(|(f, d)| (*f, deletions(d))).collect()
+    }
+
+    #[test]
+    fn stacked_fragments_keep_the_newest_and_anything_but_fragments_is_left_out() {
+        let d = deletions(&[
+            deletion("a", "c", 9),
+            deletion("a", "c", 4),
+            deletion("c", "d", 2),
+        ]);
+        let newest: Vec<u64> = d.stretches.iter().map(|s| s.newest).collect();
+        assert_eq!(newest, [9, 2]);
+        assert!(Deletions::of(&[]).is_none(), "none at all");
+        assert!(
+            Deletions::of(&[deletion("a", "c", 9), deletion("b", "d", 4)]).is_none(),
+            "overlapping and not stacked"
+        );
+        assert!(
+            Deletions::of(&[deletion("c", "d", 9), deletion("a", "b", 4)]).is_none(),
+            "out of key order"
+        );
+        assert!(Deletions::of(&[deletion("b", "b", 9)]).is_none(), "empty");
+    }
+
+    #[test]
+    fn a_table_is_hidden_only_under_a_run_and_older_than_each_deletion_over_it() {
+        // Two deletions made one after the other, the second over the keys
+        // after the first's, and the keys `k3..` written between them.
+        let d = deletions(&[deletion("k1", "k3", 50), deletion("k3", "k5", 80)]);
+        let run = d.runs().next().expect("one run");
+        assert_eq!(d.runs().count(), 1, "the two abut");
+        let hides = |t: NewTable| hides(run, &meta(&t)).expect("hides");
+
+        assert!(
+            hides(table(1, "k1", "k2", (1, 10), false)),
+            "under the first, older"
+        );
+        assert!(
+            hides(table(1, "k3", "k4", (60, 70), false)),
+            "under the second, newer than the first and older than the second"
+        );
+        assert!(
+            hides(table(1, "k2", "k4", (1, 40), false)),
+            "under both, older than both"
+        );
+        assert!(
+            !hides(table(1, "k2", "k4", (1, 60), false)),
+            "a key under the first is newer than it"
+        );
+        assert!(
+            !hides(table(1, "k0", "k2", (1, 10), false)),
+            "starts before the run"
+        );
+        assert!(
+            !hides(table(1, "k3", "k5", (60, 70), false)),
+            "holds a key at the run's end, which is outside it"
+        );
+        assert!(
+            hides(table(1, "k3", "k5", (60, 70), true)),
+            "ends at the sentinel there, before the end"
+        );
+        assert!(
+            !hides(table(1, "k1", "k2", (1, 50), false)),
+            "as new as the deletion is not older"
+        );
+    }
+
+    #[test]
+    fn the_levels_below_a_deletion_lose_what_it_hides_and_nothing_else() {
+        // L0 holds the deletions, L1 and L2 the tables under them. A gap
+        // between `k4` and `k5` splits the deletions into two runs.
+        let v = version(vec![
+            at(0, table(10, "k1", "k9", (90, 95), true)),
+            at(1, table(11, "k1", "k2", (1, 10), false)),
+            at(1, table(12, "k3", "k6", (1, 10), false)),
+            at(1, table(13, "k7", "k8", (1, 10), false)),
+            at(2, table(21, "k1", "k3", (1, 5), false)),
+            at(2, table(22, "k5", "k5", (1, 5), false)),
+            at(2, table(23, "k8", "k9", (1, 5), false)),
+        ]);
+        let gapped: &[Tombstone] = &[deletion("k1", "k4", 90), deletion("k5", "k9", 95)];
+        let found = hidden(&v, &known(&[(10, gapped)]), |_| false).expect("hidden");
+        // 12 spans the gap, and 23 holds `k9`, the second run's end.
+        assert_eq!(found, [(1, 11), (1, 13), (2, 21), (2, 22)]);
+
+        // Claimed tables stay, and the tables a deletion's own level holds
+        // are not below it.
+        let found = hidden(&v, &known(&[(10, gapped)]), |f| f == 13).expect("hidden");
+        assert_eq!(found, [(1, 11), (2, 21), (2, 22)]);
+        let in_l1: &[Tombstone] = &[deletion("k1", "k4", 90)];
+        let found = hidden(&v, &known(&[(11, in_l1)]), |_| false).expect("hidden");
+        assert_eq!(found, [(2, 21)], "only the levels below 11's");
+    }
 }

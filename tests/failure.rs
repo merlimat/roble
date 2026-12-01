@@ -1974,3 +1974,87 @@ async fn a_crash_while_a_reopen_moves_to_a_fresh_manifest_loses_no_durable_write
         }
     }
 }
+
+/// A store whose L2 holds `a1..a3` and `b1..b3` in two tables, with a range
+/// deletion over the second flushed above it: the next compaction drops that
+/// table, unread (`Db::drop_hidden`).
+async fn a_drop_ahead(env: &SimEnv, dir: &Path) -> roble::Db<SimFs> {
+    let db = roble::open_with(
+        env,
+        dir,
+        Options::new()
+            .create_if_missing(true)
+            .disable_automatic_compactions(true),
+    )
+    .await
+    .expect("create");
+    for prefix in ["a", "b"] {
+        let mut batch = Batch::new();
+        for i in 1..=3 {
+            batch
+                .put(format!("{prefix}{i}").as_bytes(), b"v")
+                .expect("put");
+        }
+        db.write_raw(&mut batch, true).await.expect("write");
+        let table = db.flush().await.expect("flush").expect("a table");
+        let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+        db.compact(1, &l1).await.expect("compact into L2");
+    }
+    let mut batch = Batch::new();
+    batch.delete_range(b"b", b"c").expect("delete range");
+    db.write_raw(&mut batch, true).await.expect("write");
+    db.flush().await.expect("flush").expect("a table");
+    db
+}
+
+/// A drop changes no answer however it ends: failed at any one operation,
+/// or crashed there, the store opens and holds what it held. The drop only
+/// takes out of the version a table nothing can see, so the edit landing or
+/// not is the whole of the difference, and neither may show.
+#[compio::test]
+async fn a_failure_or_a_crash_while_dropping_a_hidden_table_changes_no_answer() {
+    let dir = PathBuf::from("/db");
+    let held: Model = ["a1", "a2", "a3"]
+        .map(|k| (k.as_bytes().to_vec(), b"v".to_vec()))
+        .into();
+    let total = {
+        let env = SimEnv::new();
+        let db = a_drop_ahead(&env, &dir).await;
+        let before = env.sim().ops();
+        assert_eq!(db.drop_hidden().await.expect("drop"), 1);
+        env.sim().ops() - before
+    };
+    assert!(
+        total >= 3,
+        "a drop of {total} operations touches too little of the disk"
+    );
+
+    for crash in [false, true] {
+        let mut refused = 0u64;
+        for n in 1..=total {
+            let env = SimEnv::new();
+            let db = a_drop_ahead(&env, &dir).await;
+            env.sim().fail_at(n);
+            if db.drop_hidden().await.is_err() {
+                refused += 1;
+            }
+            env.sim().stop_failing();
+            drop(db);
+            if crash {
+                env.sim().crash();
+            }
+            let db = roble::open(&env, &dir).await.unwrap_or_else(|e| {
+                panic!("crash={crash}: failing operation {n} of {total} left a store that will not open: {e}")
+            });
+            assert_eq!(
+                contents(&db).await,
+                held,
+                "crash={crash}: failing operation {n} of {total} changed an answer"
+            );
+        }
+        assert!(
+            refused > 0,
+            "crash={crash}: no injection made the drop fail, so the sweep reached none of it"
+        );
+    }
+}
