@@ -872,6 +872,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23ab4b951e96ffb2da6e25cec3d038d0e2930f4c406d1ec194b5120ae41ec6d3"
 
 [[package]]
+name = "lock"
+version = "0.0.0"
+dependencies = [
+ "compio",
+ "roble",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"

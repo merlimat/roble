@@ -1,0 +1,15 @@
+[package]
+name = "lock"
+version = "0.0.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Checks that roble and Go Pebble keep each other out of one store directory."
+
+[dependencies]
+roble = { path = "../.." }
+compio = { version = "0.19.2", features = ["fs", "macros"] }
+
+[lints]
+workspace = true

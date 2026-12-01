@@ -335,6 +335,23 @@ both!(the_lock_keeps_out_a_second_owner, |fs, dir| {
     assert!(again.is_ok(), "the lock should be free once dropped");
 });
 
+/// A lock the process owned would be gone as soon as the process closed any
+/// descriptor of the file, whoever had opened it. Of the real filesystem
+/// alone, since a simulated lock has no descriptors.
+#[cfg(unix)]
+#[compio::test]
+async fn closing_another_descriptor_of_the_file_keeps_the_lock() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let path = tmp.path().join("LOCK");
+    let _held = roble::FileFs.lock(&path).await.expect("first lock");
+    drop(std::fs::File::open(&path).expect("open LOCK"));
+    let second = roble::FileFs.lock(&path).await;
+    assert!(
+        matches!(second, Err(roble::Error::Locked)),
+        "the lock must outlive another descriptor of its file"
+    );
+}
+
 /// Only the simulated filesystem can crash, so this one is not in `both!`.
 #[compio::test]
 async fn a_crash_loses_what_was_never_synced() {

@@ -14,9 +14,11 @@
 
 //! [`DefaultEnv`]: databases in the file system, on compio.
 //!
-//! The `flock` lock and the directory sync are encina's, adapted: a lock that
-//! belongs to the open rather than the process, so that a second thread of this
-//! process is kept out too (DESIGN.md §10).
+//! The lock and the directory sync are encina's, adapted: a lock that belongs
+//! to the open rather than the process, so that a second thread of this
+//! process is kept out too (DESIGN.md §10), and one Go Pebble's lock
+//! conflicts with — an open file description lock on Linux, `flock` elsewhere
+//! (`take_lock` says why each).
 //!
 //! **No direct I/O here, deliberately.** encina opens with `O_DIRECT` because
 //! its file is pages: every request it makes is already aligned in offset,
@@ -191,7 +193,7 @@ impl Fs for FileFs {
 /// The database directory's lock, released by dropping it.
 #[derive(Debug)]
 pub struct FileLock {
-    // Closing the file releases the `flock`, so holding it is the lock.
+    // Closing the file releases the lock, so holding it is the lock.
     _file: File,
 }
 
@@ -266,30 +268,67 @@ async fn open_file(path: &Path, writable: bool, truncate: bool) -> Result<File> 
 
 /// Takes an exclusive lock on `file`, which closing it releases.
 ///
-/// A `flock` lock belongs to this open of the file rather than to the process,
-/// so it also keeps out a second open by another thread of this process —
-/// which matters because a node runs hundreds of shards on a handful of
-/// threads (§1).
-#[cfg(unix)]
+/// Two things are asked of it. It belongs to this open of the file rather
+/// than to the process, so it also keeps out a second open by another thread
+/// of this process, which matters because a node runs hundreds of shards on a
+/// handful of threads (§1). And Go Pebble's lock conflicts with it, because
+/// the two take turns on one directory and must never share it: Pebble takes
+/// `fcntl(F_SETLK)`, a write lock on the whole file.
+///
+/// On Linux that is an open file description lock over the same range.
+/// `flock` would not do: Linux keeps `flock` and `fcntl` locks apart, and
+/// neither sees the other.
+#[cfg(target_os = "linux")]
+fn take_lock(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock is plain integers, for which all zeroes is a value, and
+    // the one F_OFD_SETLK requires of `l_pid`.
+    #[allow(unsafe_code)]
+    let mut whole: libc::flock = unsafe { std::mem::zeroed() };
+    // From the start with no length: the whole file, as Pebble locks it.
+    whole.l_type = libc::F_WRLCK as _;
+    whole.l_whence = libc::SEEK_SET as _;
+    // SAFETY: the descriptor is open for the duration of the call, and
+    // F_OFD_SETLK reads a flock through the pointer, which outlives it.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &raw const whole) };
+    locked_or(rc)
+}
+
+/// The same, where there are no open file description locks to take.
+///
+/// `flock` is enough here: the BSDs and macOS keep `flock` and `fcntl` locks
+/// in one list, so Pebble's lock and this one already refuse each other.
+/// Taking `fcntl(F_SETLK)` as well is not possible, since it is refused by
+/// the `flock` just taken on the same descriptor.
+#[cfg(all(unix, not(target_os = "linux")))]
 fn take_lock(file: &File) -> Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: the descriptor is open for the duration of the call, and flock
     // takes an int.
     #[allow(unsafe_code)]
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    locked_or(rc)
+}
+
+/// What a lock call returned, as a result.
+#[cfg(unix)]
+fn locked_or(rc: libc::c_int) -> Result<()> {
     if rc == -1 {
         let e = io::Error::last_os_error();
-        return Err(match e.kind() {
-            io::ErrorKind::WouldBlock => Error::Locked,
+        return Err(match e.raw_os_error() {
+            // Another owner holds it. `flock` says `EWOULDBLOCK`, which is
+            // `EAGAIN`; `fcntl` may say either.
+            Some(libc::EAGAIN | libc::EACCES) => Error::Locked,
             // Untested, with a reason rather than a test (§12). The arm above
-            // is `EWOULDBLOCK`, another owner holding the lock, which a test
-            // takes by opening the database twice. What is left is
-            // `EBADF`, `EINVAL` and `EINTR`: the first two cannot happen on a
-            // descriptor this function was just handed and a constant flag,
-            // and reaching the third would mean delivering a signal mid-call
-            // from inside the test. Covering it would need a seam through
-            // `flock` itself, and a seam exists to be used by the code it
-            // guards — this one would exist only to be exercised.
+            // is another owner holding the lock, which a test takes by
+            // opening the database twice. What is left is `EBADF`, `EINVAL`
+            // and `EINTR`: the first two cannot happen on a descriptor this
+            // function was just handed and constant arguments, and reaching
+            // the third would mean delivering a signal mid-call from inside
+            // the test. Covering it would need a seam through the call
+            // itself, and a seam exists to be used by the code it guards —
+            // this one would exist only to be exercised.
             _ => e.into(),
         });
     }
