@@ -441,8 +441,7 @@ impl<D: Disk> Level<D> {
         from: Option<u32>,
         target: &mut Vec<u8>,
     ) -> Result<bool> {
-        let below = from.is_some_and(|from| from >= 1 && self.level > from);
-        if !below {
+        if !self.below(from) {
             let metas = self.metas();
             let passed = match dir {
                 Dir::Forward => &metas[self.at..crate::version::starting_below(metas, end)?],
@@ -463,6 +462,43 @@ impl<D: Disk> Level<D> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the level is deeper than a tombstone from level `from`, below
+    /// L0, which hides every key of the level inside its span by the order
+    /// an LSM keeps ([`Level::skip`]).
+    fn below(&self, from: Option<u32>) -> bool {
+        from.is_some_and(|from| from >= 1 && self.level > from)
+    }
+
+    /// Whether a seek to `user` the way `dir` goes would pass nothing the
+    /// range tombstone `covering` holds does not hide, from `user` to the edge
+    /// of its span — by [`Level::skip`]'s two rules, and so without opening
+    /// anything.
+    ///
+    /// Asked before the seek rather than after it, so that the seek can go to
+    /// that edge and not read the block the target is in only to find that
+    /// what it holds there is deleted.
+    fn hidden_to_edge(&self, dir: Dir, user: &[u8], covering: &Covering) -> Result<bool> {
+        if self.below(covering.from) {
+            return Ok(true);
+        }
+        let metas = self.metas();
+        let passed = match dir {
+            Dir::Forward => {
+                crate::version::ending_below(metas, user)?
+                    ..crate::version::starting_below(metas, &covering.end)?
+            }
+            Dir::Reverse => {
+                crate::version::ending_below(metas, &covering.start)?
+                    ..crate::version::starting_below(metas, user)?
+            }
+        };
+        // A range the wrong way round is a level out of order, and is left to
+        // the seek, which meets it as it would have.
+        Ok(metas
+            .get(passed)
+            .is_some_and(|passed| passed.iter().all(|t| t.largest_seq_num < covering.seq)))
     }
 
     /// Positions on the level's last entry.
@@ -727,6 +763,9 @@ struct Covering {
     set: bool,
     skipped_from: Vec<u8>,
     skipped: bool,
+    /// The search key at the edge of the span a seek is sent to instead of
+    /// its target (`Scan::sought`).
+    edge: Vec<u8>,
 }
 
 impl Covering {
@@ -901,7 +940,17 @@ impl<F: Fs> Scan<F> {
                 // order to search. A table outside the bounds would only go
                 // invalid on its first seek, and is left out so that no seek
                 // opens it to find that out.
-                for (i, meta) in metas.iter().enumerate() {
+                //
+                // Newest first, which is the version's file-number order run
+                // backwards: a seek hands the range tombstones of the sources
+                // it has sought on to the ones after them (`Scan::sought`),
+                // and a tombstone hides only what is older than it. Pebble's
+                // and RocksDB's merging iterators take L0 in the same order.
+                // No answer depends on it. Where a table's file number is
+                // newer than what it holds, which only a compaction within
+                // L0 by Pebble leaves, a newer table's tombstones can reach
+                // it too late to save it a read.
+                for (i, meta) in metas.iter().enumerate().rev() {
                     if meta.overlaps_range(lower, upper)? {
                         let cursor = self.cursors.pop();
                         let level = Level::new(version, tables, 0, i, i + 1, cursor);
@@ -1023,22 +1072,96 @@ impl<F: Fs> Scan<F> {
     /// it left them, and this is where that is said. Pebble pairs them for
     /// the same reason, in `switchToMinHeap`.
     async fn sought_ge(&mut self) -> Result<()> {
-        self.covering.skipped = false;
-        for it in &mut self.iters {
-            it.seek_ge(&self.target).await?;
-        }
-        self.dir = Dir::Forward;
-        self.heap.rebuild(&self.iters, Dir::Forward)
+        self.sought(Dir::Forward).await
     }
 
     /// The same backwards: every source before the target, greatest on top.
     async fn sought_lt(&mut self) -> Result<()> {
+        self.sought(Dir::Reverse).await
+    }
+
+    /// Seeks every source to the target the way `dir` goes, and builds the
+    /// heap that way.
+    ///
+    /// **A level that a range tombstone hides at the target is sought to the
+    /// tombstone's edge instead**: to the last key before its span going
+    /// backward, the first after it going forward. Sought to the target, it
+    /// would read the block holding the target's neighbour, only for the
+    /// merge to find that key deleted and [`Scan::skip_covered`] to send the
+    /// level to the same edge — a block read for nothing, and past the block
+    /// cache a read from the device. RocksDB's and Pebble's merging iterators
+    /// seek the same way, carrying the tombstones of the levels they have
+    /// sought down to the ones below.
+    ///
+    /// Which tombstones are known before a level is sought decides what can
+    /// be skipped: the memtables', which are known before anything, and those
+    /// of the tables the levels sought before this one opened. The levels are
+    /// sought newest first, L0's tables among them ([`Scan::rebuild`]), since
+    /// a tombstone hides only what is older than it. Hidden is decided by
+    /// [`Level::hidden_to_edge`], on the rules `skip_covered` goes by, so a
+    /// level holding a key written after the tombstone inside its span is
+    /// sought to the target as before.
+    async fn sought(&mut self, dir: Dir) -> Result<()> {
         self.covering.skipped = false;
-        for it in &mut self.iters {
-            it.seek_lt(&self.target).await?;
+        {
+            let Scan {
+                iters,
+                target,
+                covering,
+                memtables,
+                snapshot,
+                batch_snapshot,
+                ..
+            } = &mut *self;
+            let target: &[u8] = target;
+            let user = InternalKey::decode(target)?.user_key;
+            covering.set = false;
+            for m in memtables.iter() {
+                for t in m.borrow().tombstones() {
+                    if visible_at(t.seq_num, *snapshot, *batch_snapshot)
+                        && t.start.as_slice() <= user
+                        && user < t.end.as_slice()
+                        && (!covering.set || t.seq_num > covering.seq)
+                    {
+                        covering.record(&t.start, &t.end, t.seq_num, None);
+                    }
+                }
+            }
+            for source in iters.iter_mut() {
+                let to_edge = match source {
+                    Source::Level(level) => {
+                        covering.set && level.hidden_to_edge(dir, user, covering)?
+                    }
+                    // A memtable is read in memory, and records no sequence
+                    // numbers to decide hidden by: it is sought as it was.
+                    Source::Mem(_) => false,
+                };
+                if to_edge {
+                    let edge = match dir {
+                        Dir::Forward => &covering.end,
+                        Dir::Reverse => &covering.start,
+                    };
+                    key::search_key_into(edge, &mut covering.edge);
+                }
+                let to: &[u8] = if to_edge { &covering.edge } else { target };
+                match dir {
+                    Dir::Forward => source.seek_ge(to).await?,
+                    Dir::Reverse => source.seek_lt(to).await?,
+                }
+                // A newer tombstone over the target, in the table this level
+                // opened, for the levels after it.
+                if let Source::Level(level) = source
+                    && let Some(table) = level.table()
+                    && let Some(t) =
+                        covering_tombstone(table, user, if covering.set { covering.seq } else { 0 })
+                {
+                    covering.record(&t.start, &t.end, t.seq_num, Some(level.level));
+                }
+            }
+            covering.set = false;
         }
-        self.dir = Dir::Reverse;
-        self.heap.rebuild(&self.iters, Dir::Reverse)
+        self.dir = dir;
+        self.heap.rebuild(&self.iters, dir)
     }
 
     /// The same to every source's last entry, for a scan with no upper bound.
