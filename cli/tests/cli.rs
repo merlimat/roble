@@ -572,8 +572,13 @@ fn a_database_open_elsewhere_is_read_and_not_written() {
     let out = on(db.path(), &["put", "unflushed", "yes"]);
     assert!(out.status.success(), "{}", stderr(&out));
 
-    let lock = std::fs::File::open(db.path().join("LOCK")).expect("open LOCK");
-    lock.lock().expect("lock");
+    // Held the way an open database holds it, which is the lock the commands
+    // have to meet: where it is not a `flock`, one would not keep them out.
+    let lock_path = db.path().join("LOCK");
+    let _lock = compio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(roble::Fs::lock(&roble::FileFs, &lock_path))
+        .expect("lock");
     let before = contents(db.path());
 
     let out = on(db.path(), &["get", "unflushed"]);

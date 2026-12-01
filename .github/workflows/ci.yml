@@ -101,6 +101,9 @@ jobs:
         env:
           DIFFERENTIAL_OUT: ${{ runner.temp }}/differential
 
+      - name: roble and Go Pebble keep each other out of one directory
+        run: compat/lock/run.sh
+
       # A killed turn's timing does not replay, so what a failure left — the
       # directory and the script, cut as the turns that ran had it — is kept.
       - name: Upload the differential's directory

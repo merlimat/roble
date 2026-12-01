@@ -2231,6 +2231,13 @@ in both directions.
   byte in the directory — MANIFEST, both markers, the log, the tables — was
   written by roble. Every other mode starts from a database Pebble built, which
   leaves Pebble's own bytes in the parts roble did not touch.
+- **Each engine kept out by the other's lock.** Taking turns on a directory
+  is safe only while the two never hold it together. `compat/lock` has Go
+  Pebble hold a store open while roble tries to open it, and the reverse, and
+  requires each refusal to be the lock's. Pebble's lock is `fcntl(F_SETLK)`
+  on the whole of `LOCK`; roble's is an open file description lock over the
+  same range on Linux, where a `flock` and Pebble's lock would not see each
+  other, and `flock` on macOS, where they do.
 - **Both engines, in turn, on one random history.** Every mode above is a fixed
   scenario. `compat/differential` generates a seeded script of segments — puts
   over a small alphabet with values from a byte to past a log block, deletes,
