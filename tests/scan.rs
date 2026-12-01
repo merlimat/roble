@@ -1472,14 +1472,22 @@ async fn a_scan_over_keys_out_of_order_ends_rather_than_skipping_round_a_tombsto
 /// Found by the `model` fuzz target, on `db-reads` with a lone range deletion
 /// flushed into a table of its own at the head of L1. A scan's first
 /// positioning opens that table on a fresh cursor and is right, so it is
-/// every one after it that is checked here.
+/// every one after it that is checked here. L2 holds an older key under the
+/// deletion, `a5`, so that its compaction into L1 does not drop it as having
+/// nothing left to hide (`crate::compact`).
 #[compio::test]
 async fn a_level_moving_onto_a_table_of_only_a_range_deletion_offers_nothing_from_the_one_it_left()
 {
     let env = SimEnv::new();
     let db = open_manual(&env, Path::new("/db")).await;
     let keys = || (0..10).map(|i| format!("k{i:02}"));
-    table_at(&db, keys(), b"old", 2).await;
+    table_at(
+        &db,
+        std::iter::once("a5".to_string()).chain(keys()),
+        b"old",
+        2,
+    )
+    .await;
     table_at(&db, keys(), b"new", 1).await;
     let mut batch = Batch::new();
     batch.delete_range(b"a", b"b").expect("delete range");

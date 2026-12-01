@@ -46,12 +46,10 @@
 //!   and the deletion stays where it is, in a table of a level above, so it
 //!   goes on hiding whatever is below. For the same reason as the first rule,
 //!   a scan or a snapshot open from before goes on reading the table.
-//!
-//! What is deliberately **not** dropped yet: a range tombstone itself, which
-//! could go once nothing below its range survives, and which stays instead.
-//! Carrying one that has nothing left to delete costs a reader a comparison;
-//! dropping one that still has something to delete brings a key back from the
-//! dead. The second mistake is the one worth not making first.
+//! - **A range deletion with nothing below it**, for the reason a point
+//!   deletion goes, and **all but the newest of the range deletions stacked
+//!   on one stretch**, for the reason an older version goes ([`carried`]).
+//!   Every key such a deletion hides in the merge is dropped all the same.
 //!
 //! **Where the output goes.** A table's bytes are written as the writer
 //! finishes each block, and the table the moment the merge has finished it
@@ -640,10 +638,10 @@ async fn merge<D: Disk>(
         iters.push(it);
     }
 
-    // Every input's tombstones, carried whole. They are what makes dropping
-    // a covered key safe, so they are gathered before any key is decided
-    // about — not because the writer needs them first, but because the rule
-    // below is only true if they are going.
+    // Every input's tombstones. Each is what makes dropping a key it covers
+    // safe, so all of them are gathered before any key is decided about, and
+    // all of them are weighed (`keep`), whether or not they go on into an
+    // output.
     //
     // Fragmented, because a range-deletion block holds fragments: tombstones
     // sorted by start, never overlapping unless they share both bounds. Two
@@ -651,6 +649,9 @@ async fn merge<D: Disk>(
     // would build a block the format refuses — and rightly, since a reader
     // walking it would have to decide what an overlap meant.
     let tombstones = fragment(tables);
+    // What goes on into the outputs: only the tombstones still hiding
+    // something below them, and of a stack only the newest (`carried`).
+    let written = carried(&tombstones, below);
 
     let mut open = Output::new(None, compression)?;
     // Reused for every entry that survives the merge. A compaction reads
@@ -727,7 +728,7 @@ async fn merge<D: Disk>(
             if open.writer.estimated_size() >= target_bytes && !open.is_empty() {
                 let finished =
                     std::mem::replace(&mut open, Output::new(Some(user.to_vec()), compression)?);
-                if let Some((bytes, bounds, entries)) = finished.finish(&tombstones, Some(user))? {
+                if let Some((bytes, bounds, entries)) = finished.finish(&written, Some(user))? {
                     // To the table that has just been started: the buffer
                     // the last one's bytes went to the disk in is the one
                     // this one's want (`TableWriter::reuse`).
@@ -756,7 +757,7 @@ async fn merge<D: Disk>(
     if holding {
         open.add(InternalKey::decode(&held)?, &held, &value)?;
     }
-    if let Some((bytes, bounds, entries)) = open.finish(&tombstones, None)? {
+    if let Some((bytes, bounds, entries)) = open.finish(&written, None)? {
         // Nothing left to hand the buffer on to: this was the last output.
         let _ = write(Chunk::Last(bytes, bounds, entries)).await?;
     }
@@ -882,6 +883,46 @@ fn keep(
         return false;
     }
     true
+}
+
+/// The range deletions a merge writes into its outputs, from every input's
+/// fragments: only those a table below the output overlaps, and of a stack
+/// over one stretch only the newest.
+///
+/// - **A deletion with nothing below it goes**, as a point deletion does
+///   ([`keep`]). Every key it hides in this merge is dropped all the same,
+///   since `keep` weighs every input's deletions, so once no level below the
+///   output holds a key in its span, nothing is left for it to hide. Pebble
+///   drops one the same way in its last snapshot stripe
+///   (`rangeTombstoneElider` in `internal/compact/tombstone_elision.go`).
+/// - **Of deletions stacked on one stretch, the newest is enough.** It hides
+///   every key the older ones do, and a reader of the output reads at a
+///   sequence number past all of them, which is why a superseded version of
+///   a key goes too (the first rule of the module doc). Pebble keeps the
+///   newest of each snapshot stripe, and roble has none.
+///
+/// `below` is read as the deletion rule reads it, each table's bounds
+/// inclusive, so a table whose last bound is the sentinel at a deletion's
+/// start keeps the deletion. Too wide keeps one that could have gone, which
+/// costs a reader a comparison; too narrow would bring a key back.
+fn carried(tombstones: &[Tombstone], below: &[(Vec<u8>, Vec<u8>)]) -> Vec<Tombstone> {
+    let mut out: Vec<Tombstone> = Vec::new();
+    for t in tombstones {
+        if let Some(last) = out.last_mut()
+            && last.start == t.start
+            && last.end == t.end
+        {
+            last.seq_num = last.seq_num.max(t.seq_num);
+            continue;
+        }
+        if below
+            .iter()
+            .any(|(lo, hi)| lo.as_slice() < t.end.as_slice() && hi.as_slice() >= t.start.as_slice())
+        {
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 /// Every input table's tombstones, fragmented into the shape a
