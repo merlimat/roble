@@ -70,16 +70,12 @@ async fn main() {
     println!("roble holds the store: Pebble is refused, by its lock");
 
     // A lock the process owned would be gone the moment any descriptor of
-    // LOCK was closed. Only where the lock is the open's; elsewhere that is
-    // the hazard file.rs describes.
-    #[cfg(target_os = "linux")]
-    {
-        drop(std::fs::File::open(dir.join("LOCK")).expect("open LOCK"));
-        if attempt(helper, dir) != "locked" {
-            fail("closing another descriptor of LOCK let Go Pebble in");
-        }
-        println!("another descriptor of LOCK closed: Pebble is still refused");
+    // LOCK was closed.
+    drop(std::fs::File::open(dir.join("LOCK")).expect("open LOCK"));
+    if attempt(helper, dir) != "locked" {
+        fail("closing another descriptor of LOCK let Go Pebble in");
     }
+    println!("another descriptor of LOCK closed: Pebble is still refused");
 
     db.close().await.expect("close");
     if attempt(helper, dir) != "opened" {

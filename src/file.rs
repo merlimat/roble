@@ -297,10 +297,12 @@ fn take_lock(file: &File) -> Result<()> {
 
 /// The same, where there are no open file description locks to take.
 ///
-/// `flock` is enough here: the BSDs and macOS keep `flock` and `fcntl` locks
-/// in one list, so Pebble's lock and this one already refuse each other.
-/// Taking `fcntl(F_SETLK)` as well is not possible, since it is refused by
-/// the `flock` just taken on the same descriptor.
+/// On macOS `flock` is enough: `flock` and `fcntl` locks are checked against
+/// each other there, so Pebble's lock and this one refuse each other, which
+/// `compat/lock` shows in both directions. Taking `fcntl(F_SETLK)` as well
+/// cannot be done, since each of the two is refused on a descriptor that
+/// holds the other. The other Unixes get the same lock, untried against
+/// Pebble.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn take_lock(file: &File) -> Result<()> {
     use std::os::fd::AsRawFd;

@@ -15,7 +15,7 @@ holds it while Pebble tries (`harness/hold-lock` is the Pebble side).
   whole file. On Linux a `flock` is invisible to that, and with one roble and
   Pebble both opened the store; roble's lock there is an open file description
   lock, which is not.
-- **A lock that is the process's.** On Linux, roble closes another descriptor
+- **A lock that is the process's.** roble closes another descriptor
   of `LOCK` while it holds the store, and Pebble must still be refused.
 - **A refusal for another reason.** roble's has to be `Error::Locked`, and
   Pebble's the errno of its `fcntl`; and each open is made again once the
@@ -23,6 +23,6 @@ holds it while Pebble tries (`harness/hold-lock` is the Pebble side).
 
 ## What it cannot catch
 
-Anything about a platform it was not run on. The lock is `flock` on macOS and
-the BSDs, where `flock` and `fcntl` locks do conflict, so a run there says
-nothing of Linux. CI runs it on Linux.
+Anything about a platform it was not run on. The lock is `flock` on macOS,
+where `flock` and `fcntl` locks do conflict, so a run there says nothing of
+Linux. CI runs it on Linux.
