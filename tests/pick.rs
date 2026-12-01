@@ -316,14 +316,154 @@ async fn a_level_below_l0_is_picked_one_table_at_a_time() {
     assert_eq!(pick.level, 1);
     assert_eq!(pick.tables.len(), 1, "one table at a time below L0");
 
-    let largest = in_l1
-        .iter()
-        .max_by_key(|(n, s)| (*s, std::cmp::Reverse(*n)));
+    // L2 is empty, so neither takes anything below along with it, and the
+    // two are a tie that goes to the older.
+    assert!(db.versions().version.level(2).is_empty());
+    let oldest = in_l1.iter().map(|(n, _)| *n).min();
     assert_eq!(
-        pick.tables[0],
-        largest.expect("a largest").0,
-        "the largest table moves the most bytes down for one merge: {in_l1:?}"
+        Some(pick.tables[0]),
+        oldest,
+        "with nothing below either, the lower file number goes first: {in_l1:?}"
     );
+}
+
+/// A store with nothing in it, which compacts only when told to, and stores
+/// values as they are so a table's size is what its keys and values make it.
+async fn empty() -> (SimEnv, roble::Db<SimFs>) {
+    let env = SimEnv::new();
+    let db = roble::open_with(
+        &env,
+        Path::new("/db"),
+        Options::new()
+            .create_if_missing(true)
+            .disable_automatic_compactions(true)
+            .lbase_max_bytes(1)
+            .compression(roble::Codec::None),
+    )
+    .await
+    .expect("open");
+    (env, db)
+}
+
+/// Writes `count` keys under `prefix`, with values of 200 bytes, and
+/// compacts the table they flush to down into `level`. Says which table it
+/// ended up as.
+///
+/// Nothing is joined on the way down as long as no level it passes through
+/// already holds a table over the same range, which the callers see to by
+/// laying the deeper level first and giving each table of a level its own
+/// prefix.
+async fn table_in<F: Fs>(db: &roble::Db<F>, level: u32, prefix: &str, count: usize) -> u64 {
+    let value = [b'v'; 200];
+    let mut batch = Batch::new();
+    for i in 0..count {
+        batch
+            .put(format!("{prefix}{i:04}").as_bytes(), &value)
+            .expect("put");
+    }
+    db.write_raw(&mut batch, true).await.expect("write");
+    let mut tables = vec![db.flush().await.expect("flush").expect("a table")];
+    for from in 0..level {
+        tables = db.compact(from, &tables).await.expect("compact");
+    }
+    assert_eq!(tables.len(), 1, "{prefix} should stay one table");
+    tables[0]
+}
+
+/// Each table of `level` with its size and the bytes of the level below
+/// that meet its range, bounds inclusive at both ends as a compaction joins
+/// them.
+fn with_overlap<F: Fs>(db: &roble::Db<F>, level: u32) -> Vec<(u64, u64, u64)> {
+    let versions = db.versions();
+    let below = versions.version.level(level + 1);
+    versions
+        .version
+        .level(level)
+        .iter()
+        .map(|t| {
+            let (lo, hi) = (
+                t.smallest_user_key().expect("bound"),
+                t.largest_user_key().expect("bound"),
+            );
+            let over = below
+                .iter()
+                .filter(|b| {
+                    b.smallest_user_key().expect("bound") <= hi
+                        && b.largest_user_key().expect("bound") >= lo
+                })
+                .map(|b| b.size)
+                .sum();
+            (t.file_num, t.size, over)
+        })
+        .collect()
+}
+
+#[compio::test]
+async fn the_table_taking_the_least_below_for_its_size_is_picked() {
+    // What a merge out of a level writes is the table plus every byte of
+    // the level below it meets, so the pick that moves a byte down for the
+    // least written is the one whose overlap is the smallest share of its
+    // size. Three tables in L1 tell that apart from the two rules it could
+    // be confused with: the largest table, which moves the most at once,
+    // and the one meeting the fewest bytes below, whatever its size.
+    let (_env, db) = empty().await;
+
+    // L2 first, so L1 can be laid over it.
+    table_in(&db, 2, "p", 30).await;
+    table_in(&db, 2, "q", 100).await;
+    table_in(&db, 2, "r", 5).await;
+
+    // Over half its size below.
+    let share = table_in(&db, 1, "p", 60).await;
+    // The largest, and about its size below.
+    let largest = table_in(&db, 1, "q", 100).await;
+    // The fewest bytes below, but more than twice its size.
+    let fewest = table_in(&db, 1, "r", 2).await;
+
+    let l1 = with_overlap(&db, 1);
+    let by = |n: u64| *l1.iter().find(|t| t.0 == n).expect("in L1");
+    let (s, l, f) = (by(share), by(largest), by(fewest));
+    assert!(
+        l.1 > s.1 && l.1 > f.1,
+        "the second should be the largest: {l1:?}"
+    );
+    assert!(
+        f.2 < s.2 && f.2 < l.2,
+        "the third should take the fewest bytes below: {l1:?}"
+    );
+
+    let pick = db.pick().expect("a pick");
+    assert_eq!(pick.level, 1);
+    assert_eq!(
+        pick.tables,
+        vec![share],
+        "the smallest share below is the first table's: {l1:?}"
+    );
+}
+
+#[compio::test]
+async fn tables_taking_the_same_share_below_go_by_file_number() {
+    // Two tables built alike over two ranges laid out alike take exactly the
+    // same share, and the lower file number wins — not the first in key
+    // order, which here is the other one.
+    let (_env, db) = empty().await;
+
+    table_in(&db, 2, "s", 10).await;
+    table_in(&db, 2, "t", 10).await;
+    let older = table_in(&db, 1, "t", 20).await;
+    let newer = table_in(&db, 1, "s", 20).await;
+
+    let l1 = with_overlap(&db, 1);
+    assert_eq!(l1.len(), 2);
+    assert_eq!(l1[0].0, newer, "the newer table is first in key order");
+    assert_eq!(
+        (l1[0].1, l1[0].2),
+        (l1[1].1, l1[1].2),
+        "the two should be the same size over the same bytes below: {l1:?}"
+    );
+    assert!(l1[0].2 > 0, "and take something along, or the tie is zero");
+
+    assert_eq!(db.pick().expect("a pick").tables, vec![older]);
 }
 
 #[compio::test]

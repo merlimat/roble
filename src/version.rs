@@ -192,7 +192,10 @@ pub(crate) fn starting_below(tables: &[Table], user: &[u8]) -> Result<usize> {
 
 /// `partition_point` for a test that can fail, which reading a bound can:
 /// the closure `partition_point` takes has nowhere to put the error.
-fn partition(tables: &[Table], before: impl Fn(&Table) -> Result<bool>) -> Result<usize> {
+pub(crate) fn partition(
+    tables: &[Table],
+    before: impl Fn(&Table) -> Result<bool>,
+) -> Result<usize> {
     let (mut lo, mut hi) = (0usize, tables.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
