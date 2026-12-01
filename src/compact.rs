@@ -32,9 +32,9 @@
 //!   whatever this compaction writes or the sweep afterwards deletes. That is
 //!   why roble needs no list of registered snapshots to compact against: a
 //!   scan already *is* the version it started on.
-//! - **A key a newer range tombstone covers**, because every input's
-//!   tombstones are carried into the output, so the thing that hid the key
-//!   is still there to hide whatever is below.
+//! - **A key a newer range tombstone covers**, because the tombstone that
+//!   hid it either goes on into the output, still there to hide whatever is
+//!   below, or has nothing below it left to hide ([`carried`]).
 //! - **A deletion with nothing below it.** A tombstone exists to hide an
 //!   older version; once no level below the output holds the key, there is
 //!   nothing left for it to hide and it is only cost. This is the one rule
@@ -863,8 +863,9 @@ fn keep(
     tombstones: &[Tombstone],
     below: &[(Vec<u8>, Vec<u8>)],
 ) -> bool {
-    // A newer range tombstone hides it, and that tombstone is going into the
-    // output, so it will go on hiding whatever is below.
+    // A newer range tombstone hides it, and that tombstone either goes on
+    // into the output, to go on hiding whatever is below, or has nothing
+    // below it left to hide (`carried`).
     if tombstones
         .iter()
         .any(|t| t.seq_num > seq && t.start.as_slice() <= user && user < t.end.as_slice())
