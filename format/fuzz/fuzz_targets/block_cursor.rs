@@ -20,6 +20,10 @@
 //! entries a step back keeps (`Behind`) are only right while they belong to
 //! the block the cursor is on. After every move the cursor must be on the
 //! entry the `Vec` says, or on none.
+//!
+//! Each seek also picks whether it searches the block's restart keys or its
+//! `Summary`, which must find the same restart point however the keys tie in
+//! the eight bytes it keeps of each.
 
 #![no_main]
 
@@ -30,7 +34,7 @@ use libfuzzer_sys::fuzz_target;
 use roble_format::TableFormat;
 use roble_format::block::Block;
 use roble_format::block::BlockBuilder;
-use roble_format::block::restart::Cursor;
+use roble_format::block::restart::{Cursor, Summary};
 use roble_format::key;
 
 #[derive(Arbitrary, Debug)]
@@ -44,6 +48,10 @@ struct BlockCase {
     restart_interval: u8,
     /// User key, trailer, value.
     entries: Vec<(Vec<u8>, u64, Vec<u8>)>,
+    /// How far an entry may share the key before it: to that key's user key
+    /// (Pebblev3 on), to its own user key (older Pebble), or into the
+    /// trailers (RocksDB). A seek compares from where the sharing ends.
+    cap: u8,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -53,11 +61,18 @@ enum Op {
     Next,
     Prev,
     /// Seek to a stored key exactly, picked by index.
-    SeekGeStored(bool, u8),
-    SeekLtStored(bool, u8),
+    SeekGeStored(Pick, u8),
+    SeekLtStored(Pick, u8),
     /// Seek to a user key with an arbitrary trailer.
-    SeekGe(bool, Vec<u8>, u64),
-    SeekLt(bool, Vec<u8>, u64),
+    SeekGe(Pick, Vec<u8>, u64),
+    SeekLt(Pick, Vec<u8>, u64),
+}
+
+/// Which block a seek is in, and whether it searches the block's summary.
+#[derive(Arbitrary, Debug, Clone, Copy)]
+struct Pick {
+    block: bool,
+    summarized: bool,
 }
 
 struct Built {
@@ -78,7 +93,11 @@ fn build(case: BlockCase) -> Built {
     let mut b = BlockBuilder::new(usize::from(case.restart_interval));
     let mut prev: &[u8] = &[];
     for (k, v) in &entries {
-        let max_shared = roble_format::block::max_shared_len(TableFormat::Pebblev4, prev, k);
+        let max_shared = match case.cap % 3 {
+            0 => roble_format::block::max_shared_len(TableFormat::Pebblev4, prev, k),
+            1 => roble_format::block::max_shared_len(TableFormat::Pebblev2, prev, k),
+            _ => usize::MAX,
+        };
         b.add(k, v, max_shared, None, false);
         prev = k;
     }
@@ -98,6 +117,10 @@ fuzz_target!(|case: Case| {
         Block::new(&built[0].bytes).expect("a built block"),
         Block::new(&built[1].bytes).expect("a built block"),
     ];
+    let summaries = [
+        Summary::new(&blocks[0]).expect("a built block's summary"),
+        Summary::new(&blocks[1]).expect("a built block's summary"),
+    ];
 
     let mut cursor = Cursor::new();
     // Which block the cursor is on, and which entry of it, if any.
@@ -114,12 +137,12 @@ fuzz_target!(|case: Case| {
                 keys[usize::from(i) % keys.len()].clone()
             }
         };
-        // A seek: which block, the target, and whether it is `seek_ge`.
+        // A seek: where, the target, and whether it is `seek_ge`.
         let seek = match op {
-            Op::SeekGeStored(w, i) => Some((w, stored(w, i), true)),
-            Op::SeekLtStored(w, i) => Some((w, stored(w, i), false)),
-            Op::SeekGe(w, ref k, t) => Some((w, key::encode_with_trailer(k, t), true)),
-            Op::SeekLt(w, ref k, t) => Some((w, key::encode_with_trailer(k, t), false)),
+            Op::SeekGeStored(p, i) => Some((p, stored(p.block, i), true)),
+            Op::SeekLtStored(p, i) => Some((p, stored(p.block, i), false)),
+            Op::SeekGe(p, ref k, t) => Some((p, key::encode_with_trailer(k, t), true)),
+            Op::SeekLt(p, ref k, t) => Some((p, key::encode_with_trailer(k, t), false)),
             _ => None,
         };
         let (what, r) = match op {
@@ -142,16 +165,27 @@ fuzz_target!(|case: Case| {
                 ("prev", cursor.prev(&blocks[on]))
             }
             _ => {
-                let (which, target, ge) = seek.expect("every other op is a seek");
-                on = usize::from(which);
+                let (pick, target, ge) = seek.expect("every other op is a seek");
+                on = usize::from(pick.block);
+                let (block, summary) = (&blocks[on], &summaries[on]);
                 let keys = &built[on].keys;
                 let cmp = |k: &Vec<u8>| key::compare(k, &target).expect("internal keys");
                 if ge {
                     want = keys.iter().position(|k| cmp(k) != Ordering::Less);
-                    ("seek_ge", cursor.seek_ge(&blocks[on], &target))
+                    let r = if pick.summarized {
+                        cursor.seek_ge_summarized(block, summary, &target)
+                    } else {
+                        cursor.seek_ge(block, &target)
+                    };
+                    ("seek_ge", r)
                 } else {
                     want = keys.iter().rposition(|k| cmp(k) == Ordering::Less);
-                    ("seek_lt", cursor.seek_lt(&blocks[on], &target))
+                    let r = if pick.summarized {
+                        cursor.seek_lt_summarized(block, summary, &target)
+                    } else {
+                        cursor.seek_lt(block, &target)
+                    };
+                    ("seek_lt", r)
                 }
             }
         };

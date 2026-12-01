@@ -10,7 +10,7 @@ own, outside the workspace, because it needs nightly and the sanitizer flags
 | `decode_block`   | one fetched block              | a panic, in any block reader or cursor move           |
 | `decode_table`   | a whole sstable                | a panic, opening, dumping, seeking or filtering       |
 | `roundtrip`      | structured (`arbitrary`)       | a table, batch, framed stream or fragmenting that does not give back what went in |
-| `block_cursor`   | structured (`arbitrary`)       | the restart cursor off the entry a sorted `Vec` says  |
+| `block_cursor`   | structured (`arbitrary`)       | the restart cursor off the entry a sorted `Vec` says, seeking by restart keys or by a summary |
 
 For the three decode targets, any answer is allowed: a decoder handed garbage
 may return an error or a wrong value. A panic, an abort, a hang or an

@@ -31,12 +31,16 @@
 //! reordering on a hit. An LRU would have to move an entry on every read,
 //! which is a write to shared state for what is otherwise a pure read.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
+use roble_format::block::Block;
+use roble_format::block::restart::Summary;
+
 use crate::env::Fs;
+use crate::error::Result;
 use crate::table::OpenTable;
 
 /// How many tables one thread keeps open by default: **no limit**, which is
@@ -294,7 +298,76 @@ type TableClock<F> = Rc<RefCell<Clock<TableKey, Rc<OpenTable<<F as Fs>::Disk>>>>
 /// The block cache's shape. Not parameterised by the filesystem: a block is
 /// bytes, and keeping it that way is what stops a cycle — the table cache
 /// holds open tables, and an open table holds one of these.
-type BlockClock = Rc<RefCell<Clock<BlockKey, Rc<Vec<u8>>>>>;
+type BlockClock = Rc<RefCell<Clock<BlockKey, Rc<HeldBlock>>>>;
+
+/// A block's decoded bytes as the cache holds them, with the summary of its
+/// restart keys once a seek has been in it.
+///
+/// **The summary is what a seek searches** rather than the restart keys
+/// spread through the block: in a block the CPU has not cached, each of those
+/// is a cache miss that waits for the one before it, and the summary is one
+/// small allocation ([`Summary`]).
+///
+/// Made at a block's first seek rather than when the block arrives, because
+/// most blocks a store reads are never sought in: a scan reads its blocks
+/// from their first entry on, and a compaction reads every block of its
+/// inputs that way. The first seek usually finds the block still in the CPU's
+/// cache from the read that brought it, so making the summary costs it no
+/// misses.
+///
+/// **The cache's budget counts the block's bytes, not the summary**, as it
+/// does not count its own bookkeeping per block. A summary is eight bytes a
+/// restart point plus the prefix the block's restart keys share: 87 bytes
+/// for a 16 KiB block of the benchmark's records, 0.54% of it.
+pub struct HeldBlock {
+    bytes: Vec<u8>,
+    summary: OnceCell<Summary>,
+}
+
+/// How large, and whether a seek has made its summary: the bytes themselves
+/// are a block's worth of noise.
+impl std::fmt::Debug for HeldBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldBlock")
+            .field("len", &self.bytes.len())
+            .field("summarized", &self.summary.get().is_some())
+            .finish()
+    }
+}
+
+impl HeldBlock {
+    /// Holds a block's decoded bytes, with no summary yet.
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        HeldBlock {
+            bytes,
+            summary: OnceCell::new(),
+        }
+    }
+
+    /// The block's decoded bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The block, to step through.
+    pub(crate) fn block(&self) -> Result<Block<'_>> {
+        Ok(Block::new(&self.bytes)?)
+    }
+
+    /// The block, to seek in, and its summary, made now if no seek has made
+    /// it yet.
+    pub(crate) fn searchable(&self) -> Result<(Block<'_>, &Summary)> {
+        let block = Block::new(&self.bytes)?;
+        let summary = match self.summary.get() {
+            Some(summary) => summary,
+            None => {
+                let made = Summary::new(&block)?;
+                self.summary.get_or_init(|| made)
+            }
+        };
+        Ok((block, summary))
+    }
+}
 
 /// What identifies a block: the store, the table, and where in it.
 ///
@@ -324,7 +397,7 @@ impl BlockCache {
     /// Decoded, not as read: a compressed block is decompressed once and kept
     /// that way, so what is cached is no longer the bytes that came off the
     /// disk (§8).
-    pub fn get(&self, file_num: u64, offset: u64) -> Option<Rc<Vec<u8>>> {
+    pub fn get(&self, file_num: u64, offset: u64) -> Option<Rc<HeldBlock>> {
         self.clock.borrow_mut().get(&BlockKey {
             store: self.store,
             file_num,
@@ -333,15 +406,15 @@ impl BlockCache {
     }
 
     /// Keeps a decoded block, evicting until it fits.
-    pub fn hold(&self, file_num: u64, offset: u64, bytes: Rc<Vec<u8>>) {
-        let cost = bytes.len();
+    pub fn hold(&self, file_num: u64, offset: u64, block: Rc<HeldBlock>) {
+        let cost = block.bytes.len();
         self.clock.borrow_mut().insert(
             BlockKey {
                 store: self.store,
                 file_num,
                 offset,
             },
-            bytes,
+            block,
             cost,
         );
     }
@@ -540,6 +613,31 @@ impl<F: Fs> Default for Caches<F> {
 mod tests {
     use super::*;
 
+    /// A held block has no summary until a seek wants one, stepping through
+    /// it makes none, and the first seek's is the one every later seek
+    /// searches: a scan never pays for a summary, and a seek pays once.
+    #[test]
+    fn a_held_block_is_summarized_by_its_first_seek_and_only_then() {
+        let mut b = roble_format::block::BlockBuilder::new(4);
+        for i in 0..40 {
+            let key = roble_format::key::encode(
+                format!("k{i:03}").as_bytes(),
+                1,
+                roble_format::key::Kind::Set,
+            );
+            b.add(&key, b"v", usize::MAX, None, false);
+        }
+        let held = HeldBlock::new(b.finish().to_vec());
+        let summarized = |held: &HeldBlock| format!("{held:?}").contains("summarized: true");
+        assert!(!summarized(&held), "made with a summary");
+        held.block().expect("a block");
+        assert!(!summarized(&held), "stepping made a summary");
+        let (_, first) = held.searchable().expect("a block");
+        assert!(summarized(&held), "a seek made no summary");
+        let (_, again) = held.searchable().expect("a block");
+        assert!(std::ptr::eq(first, again), "the second seek made another");
+    }
+
     #[test]
     fn block_keys_spread_over_the_low_bits_the_map_buckets_by() {
         // The map takes a key's bucket from the low bits of its hash, so a
@@ -579,7 +677,7 @@ mod tests {
         let caches: Caches = Caches::new(DEFAULT_OPEN_TABLES, 1 << 20);
         let (one, other) = (caches.blocks(0), caches.blocks(1));
         assert!(one.is_empty() && other.is_empty());
-        one.hold(7, 0, Rc::new(vec![0; 100]));
+        one.hold(7, 0, Rc::new(HeldBlock::new(vec![0; 100])));
         assert_eq!((one.len(), other.len()), (1, 1));
         assert!(!other.is_empty());
         assert_eq!(other.bytes_held(), 100);
