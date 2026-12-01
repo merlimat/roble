@@ -1704,10 +1704,11 @@ write, and a background compaction under the read phases.
 
 As built, `compact(level, tables)` does the merge and `pick()` chooses what to
 feed it, with `compact_once()` joining the two. What a merge drops, and why
-each is safe, is written out in `src/compact.rs`; what it does not drop yet is
-a range tombstone that has nothing left below it, since carrying a spent
-tombstone costs a reader a comparison and dropping a live one brings a key
-back from the dead. The output is split at `Options::target_file_size` — 2 MiB
+each is safe, is written out in `src/compact.rs`. A range tombstone is
+written into the output only while a table below the output overlaps its
+span, as Pebble writes one in its last snapshot stripe, and of the tombstones
+stacked on one span only the newest is written. The keys a dropped tombstone
+hid in the merge are dropped all the same. The output is split at `Options::target_file_size` — 2 MiB
 for L0 and twice that for each level below, as Pebble's `TargetFileSizes` —
 and a tombstone straddling a split is clipped at it, so the tables either side
 meet at one user key rather than overlapping across it.
@@ -1757,8 +1758,8 @@ compaction, which Pebble runs by default. A merge would read such a table only
 to drop every key in it. The deletions weighed are the ones the store has
 learned of its tables, from the tables it writes and the ones it opens, as it
 learns their entry counts. It keeps only those of tables still in the version
-and above the deepest level holding a table, where a trimmer's deletions come
-to rest, since a range deletion is never dropped. A store that has just opened
+and above the deepest level holding a table, which have something below them
+to hide. A store that has just opened
 drops nothing under a table until something has opened or written that table;
 Pebble reads every table's deletions in the background after it opens.
 

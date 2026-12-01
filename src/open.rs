@@ -2110,12 +2110,10 @@ impl<F: Fs> Db<F> {
     ///
     /// Forgets on the way the deletions of tables the version has let go,
     /// and of those in the deepest level holding a table, which have nothing
-    /// below them to hide. A trimmer's deletions come to rest there, since a
-    /// range deletion is never dropped (`crate::compact`). Nothing is lost by
-    /// it: a level below gains tables only from a compaction out of that one,
-    /// which writes them, and what a compaction writes is learned again. The
-    /// deletions waiting in the levels above it are kept, and they grow with
-    /// what is deleted.
+    /// below them to hide; the next compaction to rewrite them drops them
+    /// (`crate::compact`). Nothing is lost by it: a level below gains tables
+    /// only from a compaction out of that one, which writes them, and what a
+    /// compaction writes is learned again.
     pub(crate) fn hidden_tables(&self) -> Result<Vec<(u32, u64)>> {
         let versions = self.version_set();
         let version = &versions.version;

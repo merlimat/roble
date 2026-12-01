@@ -1057,11 +1057,14 @@ async fn a_get_at_the_key_a_split_tombstone_ends_at_reads_the_table_that_starts_
 
     // Older versions below, then a tombstone over them and newer versions on
     // top, merged together so the output splits with the tombstone across
-    // every boundary.
+    // every boundary. A key past the tombstone's end keeps the table below
+    // from being dropped whole under it (`Db::drop_hidden`), so the
+    // tombstone has something left to hide and is not dropped as spent.
     let mut old = Batch::new();
     for i in 0..120 {
         old.put(format!("s{i:04}").as_bytes(), b"old").expect("put");
     }
+    old.put(b"t0000", b"old").expect("put");
     let deep = flush_batch(&db, &mut old).await;
     let l1 = db.compact(0, &[deep]).await.expect("compact");
     db.compact(1, &l1).await.expect("compact");
@@ -1155,11 +1158,13 @@ async fn a_tombstone_across_a_split_leaves_tables_that_touch() {
     let db = open_splitting(&env, &dir, 4096).await;
 
     // Something below, so the tombstone is not elided for having nothing
-    // left to hide.
+    // left to hide, and a key past the tombstone's end, so the table below
+    // is not dropped whole under it (`Db::drop_hidden`) first.
     let mut old = Batch::new();
     for i in 0..20 {
         old.put(format!("q{i:04}").as_bytes(), b"old").expect("put");
     }
+    old.put(b"r0000", b"old").expect("put");
     let deep = flush_batch(&db, &mut old).await;
     for level in 0..3 {
         let tables: Vec<u64> = db
@@ -2536,4 +2541,120 @@ async fn a_reopened_store_drops_what_it_learns_of_as_tables_open() {
     assert_eq!(db.get(b"k05", Comparison::Equal).await.expect("get"), None);
     assert_eq!(db.drop_hidden().await.expect("drop"), 2);
     assert_eq!(level(&db, 2), [l2[0], l2[3], l2[4]]);
+}
+
+/// The range deletions the tables of `at` hold, as `(start, end, sequence)`,
+/// read from the bytes on disk.
+fn range_deletions_at(
+    env: &SimEnv,
+    dir: &Path,
+    db: &roble::Db<SimFs>,
+    at: u32,
+) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    for n in level(db, at) {
+        let bytes = env
+            .sim()
+            .durable(&dir.join(roble_format::files::table_filename(n)))
+            .expect("the table is on disk");
+        let table = roble_format::sst::Table::open(&bytes).expect("open the table");
+        for t in table.range_deletions().expect("its range deletions") {
+            out.push((
+                String::from_utf8(t.start).expect("utf-8"),
+                String::from_utf8(t.end).expect("utf-8"),
+                t.seq_num,
+            ));
+        }
+    }
+    out
+}
+
+/// Writes `keys`, each with the value `old`, flushes them and compacts the
+/// table down to L2.
+async fn old_in_l2<F: Fs>(db: &roble::Db<F>, keys: &[&str]) {
+    let mut batch = Batch::new();
+    for key in keys {
+        batch.put(key.as_bytes(), b"old").expect("put");
+    }
+    let table = flush_batch(db, &mut batch).await;
+    let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+    db.compact(1, &l1).await.expect("compact into L2");
+}
+
+/// A range deletion with nothing below the level a compaction writes it to
+/// is not written: no table below holds a key in its span, so it has nothing
+/// left to hide. The keys it hid in the merge are dropped all the same, and
+/// stay gone once the store is reopened.
+#[compio::test]
+async fn a_range_deletion_with_nothing_below_it_goes_and_what_it_hid_with_it() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    let mut batch = Batch::new();
+    for key in ["a1", "a2", "a3", "a4", "a5"] {
+        batch.put(key.as_bytes(), b"v").expect("put");
+    }
+    let keys = flush_batch(&db, &mut batch).await;
+    let deletion = delete_and_flush(&db, b"a2", b"a4").await;
+
+    db.compact(0, &[keys, deletion]).await.expect("compact");
+    assert_eq!(range_deletions_at(&env, &dir, &db, 1), []);
+    let left: Model = ["a1", "a4", "a5"]
+        .map(|k| (k.as_bytes().to_vec(), b"v".to_vec()))
+        .into();
+    assert_eq!(contents(&db).await, left);
+
+    drop(db);
+    env.sim().crash();
+    let db = open_unscheduled(&env, &dir).await;
+    assert_eq!(contents(&db).await, left, "what it hid stays gone");
+}
+
+/// A range deletion goes on into the output while a table below overlaps its
+/// span, and only then: one ending where a table below starts goes, and one
+/// starting at a table's last key stays, to hide that key.
+#[compio::test]
+async fn a_range_deletion_goes_on_only_while_a_table_below_overlaps_it() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    old_in_l2(&db, &["e5", "e9"]).await;
+    old_in_l2(&db, &["f1", "f3"]).await;
+    let mut batch = Batch::new();
+    batch.delete_range(b"e1", b"e5").expect("delete range");
+    batch.delete_range(b"f3", b"f9").expect("delete range");
+    let deletions = flush_batch(&db, &mut batch).await;
+    let seq = db.versions().last_seq_num;
+
+    db.compact(0, &[deletions]).await.expect("compact");
+    assert_eq!(
+        range_deletions_at(&env, &dir, &db, 1),
+        [("f3".to_string(), "f9".to_string(), seq)],
+        "`e1..e5` ends where `e5..e9` starts, and `f3..f9` starts at f1..f3's last key"
+    );
+    let left: Model = ["e5", "e9", "f1"]
+        .map(|k| (k.as_bytes().to_vec(), b"old".to_vec()))
+        .into();
+    assert_eq!(contents(&db).await, left);
+}
+
+/// Of range deletions stacked on one stretch, only the newest goes on into
+/// the output: it hides every key the older ones do, and nothing reads the
+/// output at a sequence number between them.
+#[compio::test]
+async fn of_range_deletions_stacked_on_one_stretch_only_the_newest_goes_on() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    old_in_l2(&db, &["g3"]).await;
+    let older = delete_and_flush(&db, b"g1", b"g5").await;
+    let newer = delete_and_flush(&db, b"g1", b"g5").await;
+    let seq = db.versions().last_seq_num;
+
+    db.compact(0, &[older, newer]).await.expect("compact");
+    assert_eq!(
+        range_deletions_at(&env, &dir, &db, 1),
+        [("g1".to_string(), "g5".to_string(), seq)]
+    );
+    assert_eq!(contents(&db).await, Model::new());
 }
