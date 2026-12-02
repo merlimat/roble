@@ -1399,9 +1399,13 @@ impl<F: Fs> Scan<F> {
             next.user
                 .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
             let mut chosen = None;
-            if let Some(wait) =
-                self.take_newest_visible(&next.user, Dir::Forward, &mut next.value, &mut chosen)?
-            {
+            if let Some(wait) = self.take_newest_visible(
+                &next.user,
+                true,
+                Dir::Forward,
+                &mut next.value,
+                &mut chosen,
+            )? {
                 self.take_waiting(wait, &next.user, Dir::Forward, &mut next.value, &mut chosen)
                     .await?;
             }
@@ -1450,9 +1454,13 @@ impl<F: Fs> Scan<F> {
             next.user
                 .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
             let mut chosen = None;
-            if let Some(wait) =
-                self.take_newest_visible(&next.user, Dir::Reverse, &mut next.value, &mut chosen)?
-            {
+            if let Some(wait) = self.take_newest_visible(
+                &next.user,
+                true,
+                Dir::Reverse,
+                &mut next.value,
+                &mut chosen,
+            )? {
                 self.take_waiting(wait, &next.user, Dir::Reverse, &mut next.value, &mut chosen)
                     .await?;
             }
@@ -1598,6 +1606,16 @@ impl<F: Fs> Scan<F> {
     /// of the reads it did not make: their state, written and read back
     /// through memory on each call down to the block (§8).
     ///
+    /// **Most turns compare no user key.** The first version is on `user`
+    /// when the caller took `user` from the top, as `on_user` says. After
+    /// that, the versions of one user key arrive with their trailers
+    /// strictly falling — rising, going backward — so a top whose trailer
+    /// has not moved that way from the version just stepped past is on
+    /// another key, and only one whose trailer has is compared. Pebble's
+    /// `nextUserKey` makes the same test. Keys written in order are numbered
+    /// in that order, so a scan over them tells nearly every key from the
+    /// last by its trailer; over keys written at random, about half.
+    ///
     /// The newest visible version so far is in `chosen`, and its value in
     /// `value`. Every source ends past the key — forward, past its last
     /// version; backward, before its first — so the caller can simply go
@@ -1605,20 +1623,34 @@ impl<F: Fs> Scan<F> {
     fn take_newest_visible(
         &mut self,
         user: &[u8],
+        on_user: bool,
         dir: Dir,
         value: &mut Vec<u8>,
         chosen: &mut Option<(u64, Kind)>,
     ) -> Result<Option<Wait>> {
+        // The raw trailer of the version last stepped past.
+        let mut passed: Option<u64> = None;
         while let Some(i) = self.heap.top() {
-            // The key, decoded once, out of the borrowed bytes rather than a
-            // copy of them: the user key to compare, the trailer, and for a
-            // version whose value is taken, what reading that value needs
-            // decoded too. The borrow ends before anything below needs the
-            // source mutably.
-            let k = InternalKey::decode(self.iters[i].key())?;
-            if k.user_key != user {
+            let encoded = self.iters[i].key();
+            let (user_key, trailer) = key::split_encoded(encoded)?;
+            let on = match passed {
+                None => on_user || user_key == user,
+                Some(last) => {
+                    let onward = match dir {
+                        Dir::Forward => trailer > last,
+                        Dir::Reverse => trailer < last,
+                    };
+                    !onward && user_key == user
+                }
+            };
+            if !on {
                 break;
             }
+            // The key, decoded once, out of the borrowed bytes rather than a
+            // copy of them: the trailer, and for a version whose value is
+            // taken, what reading that value needs decoded too. The borrow
+            // ends before anything below needs the source mutably.
+            let k = InternalKey::decode(encoded)?;
             let (seq_num, kind) = (k.seq_num, k.kind);
             // A level waiting at a table it has not opened stands in with
             // that table's bound, which can be at `user` without the table
@@ -1660,6 +1692,7 @@ impl<F: Fs> Scan<F> {
                 return Ok(Some(Wait::Cross(i)));
             }
             self.heap.stepped(&self.iters)?;
+            passed = Some(trailer);
         }
         Ok(None)
     }
@@ -1700,7 +1733,7 @@ impl<F: Fs> Scan<F> {
                     self.heap.stepped(&self.iters)?;
                 }
             }
-            match self.take_newest_visible(user, dir, value, chosen)? {
+            match self.take_newest_visible(user, false, dir, value, chosen)? {
                 Some(next) => wait = next,
                 None => return Ok(()),
             }
