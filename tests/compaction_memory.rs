@@ -167,8 +167,8 @@ async fn a_compaction_holds_part_of_one_output_table() {
     // opening are both alive, so the chunk is paid for twice over.
     //
     // Plus the span the merge reads its one input in, which is the same size
-    // whatever the target: an output held whole, three targets, would still
-    // be two over this.
+    // whatever the target. Holding each output whole would still be refused:
+    // that held three targets, twice this, before there was a span at all.
     let allowed = target + COMPACTION_READAHEAD;
     assert!(
         peak < allowed,
