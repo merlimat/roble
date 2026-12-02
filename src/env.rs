@@ -257,6 +257,22 @@ pub trait Disk: Sized + 'static {
         class: Self::Class,
     ) -> impl Future<Output = (Result<()>, WriteBuf)>;
 
+    /// Says that the file will be read a block at a time, wherever a lookup
+    /// lands, so that the disk should read no more than each read asks for.
+    ///
+    /// What every table is told when it is opened to be read (§8). Left to
+    /// itself, a kernel reads ahead of a read it takes to be one of a run,
+    /// and a lookup past memory is not one: what comes in after the block it
+    /// wanted is read for nothing and takes the place of pages the lookups
+    /// after it would have found. The reads that do want the blocks after one
+    /// — a scan's and a compaction's — ask for them in the same call. RocksDB
+    /// tells its tables the same (`advise_random_on_open`), and Pebble opens
+    /// its tables with `vfs.RandomReadsOption`.
+    ///
+    /// A hint, which a disk is free to ignore, and so it cannot fail. The
+    /// default ignores it.
+    fn advise_random(&self) {}
+
     /// Makes every finished write durable, and the file's length.
     fn sync(&self, class: Self::Class) -> impl Future<Output = Result<()>>;
 

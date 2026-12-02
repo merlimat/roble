@@ -352,6 +352,104 @@ async fn closing_another_descriptor_of_the_file_keeps_the_lock() {
     );
 }
 
+/// What the advice is for, seen from the page cache: after a read through a
+/// disk told its reads are random, the kernel holds the pages that read
+/// asked for and no more (DESIGN.md §8). The same read through a disk told
+/// nothing holds more, and that half is what shows the test can see the
+/// difference at all.
+///
+/// Of the real filesystem alone, since a simulated one has no page cache,
+/// and of Linux alone, where the advice is given. Under the target directory
+/// rather than the system's temporary one, which may be a tmpfs, where the
+/// pages are the file and none can be dropped.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn an_advised_disk_reads_no_more_than_it_is_asked_for() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let path = tmp.path().join("000001.sst");
+    write_file(&roble::FileFs, &path, &vec![7; 1 << 20]).await;
+
+    // A block, as a lookup reads one.
+    let len = 16 << 10;
+    let pages = len / page_size();
+    let without = resident_after_reading(&path, len, false).await;
+    let with = resident_after_reading(&path, len, true).await;
+    assert!(
+        without > pages,
+        "without the advice the page cache held {without} pages after a read of {pages}: \
+         the kernel read nothing ahead, so the advice cannot be seen here"
+    );
+    assert_eq!(
+        with, pages,
+        "with the advice the page cache held {with} pages after a read of {pages}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn page_size() -> usize {
+    // SAFETY: sysconf takes and returns integers.
+    #[allow(unsafe_code)]
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).expect("a page size")
+}
+
+/// Drops `path`'s pages from the page cache, reads its first `len` bytes
+/// through a disk opened on it, advised or not, and counts the pages the
+/// page cache then holds.
+#[cfg(target_os = "linux")]
+async fn resident_after_reading(path: &Path, len: usize, advise: bool) -> usize {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(path).expect("open");
+    // SAFETY: the descriptor is open for the duration of the call, which
+    // takes nothing else but integers.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(rc, 0, "dropping the file's pages");
+    assert_eq!(resident(&file), 0, "the file's pages before the read");
+
+    let disk = roble::FileFs
+        .open(path, Access::ReadOnly)
+        .await
+        .expect("open");
+    if advise {
+        disk.advise_random();
+    }
+    let (result, _) = disk.read(ReadBuf::with_len(len), 0, ()).await;
+    result.expect("read");
+    disk.close().await.expect("close");
+    resident(&file)
+}
+
+/// How many of `file`'s pages the page cache holds.
+#[cfg(target_os = "linux")]
+fn resident(file: &std::fs::File) -> usize {
+    use std::os::fd::AsRawFd;
+
+    let len = usize::try_from(file.metadata().expect("metadata").len()).expect("a length");
+    let mut pages = vec![0u8; len.div_ceil(page_size())];
+    // SAFETY: a read-only mapping of an open file, of the file's length,
+    // which nothing reads through and which is unmapped before it goes out
+    // of scope; mincore writes one byte for each of its pages into `pages`,
+    // which has one for each.
+    #[allow(unsafe_code)]
+    unsafe {
+        let at = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(at, libc::MAP_FAILED, "mapping the file");
+        let rc = libc::mincore(at, len, pages.as_mut_ptr());
+        libc::munmap(at, len);
+        assert_eq!(rc, 0, "asking which pages are resident");
+    }
+    pages.iter().filter(|&&p| p & 1 == 1).count()
+}
+
 /// Only the simulated filesystem can crash, so this one is not in `both!`.
 #[compio::test]
 async fn a_crash_loses_what_was_never_synced() {

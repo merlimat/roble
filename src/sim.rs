@@ -130,6 +130,11 @@ struct State {
     /// Bytes handed back by reads, so a test can tell a store that fetches
     /// the blocks it needs from one that reads whole files.
     bytes_read: u64,
+    /// The files a disk was told would be read at random
+    /// ([`Disk::advise_random`]). Not an operation: a hint cannot fail, so it
+    /// is no place to inject a failure, and counting it would move every
+    /// operation after it.
+    advised_random: std::collections::BTreeSet<PathBuf>,
 }
 
 impl State {
@@ -190,6 +195,12 @@ impl SimFs {
     /// How many operations have run.
     pub fn ops(&self) -> u64 {
         self.state.borrow().ops
+    }
+
+    /// Whether a disk opened on `path` has been told that the file will be
+    /// read at random ([`Disk::advise_random`]).
+    pub fn advised_random(&self, path: &Path) -> bool {
+        self.state.borrow().advised_random.contains(path)
     }
 
     /// Makes the `n`th operation from now fail, counting from one.
@@ -592,6 +603,14 @@ impl Disk for SimDisk {
         }
         file.live[start..end].copy_from_slice(buf.as_slice());
         (Ok(()), buf)
+    }
+
+    fn advise_random(&self) {
+        self.fs
+            .state
+            .borrow_mut()
+            .advised_random
+            .insert(self.path.clone());
     }
 
     async fn sync(&self, _class: ()) -> Result<()> {

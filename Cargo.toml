@@ -66,8 +66,9 @@ tempfile = "3"
 libc = "0.2"
 
 # The format crate needs no unsafe and forbids it. The engine needs exactly two
-# things of libc — the directory lock and F_NOCACHE — so it denies unsafe and
-# allows it at those call sites, each with a SAFETY comment.
+# things of libc — the directory lock and the advice that turns the kernel's
+# read-ahead off for a table — so it denies unsafe and allows it at those call
+# sites, each with a SAFETY comment.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

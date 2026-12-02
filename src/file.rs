@@ -238,6 +238,10 @@ impl Disk for FileDisk {
         }
     }
 
+    fn advise_random(&self) {
+        advise_random(&self.file);
+    }
+
     async fn sync(&self, _class: ()) -> Result<()> {
         Ok(self.file.sync_all().await?)
     }
@@ -250,6 +254,34 @@ impl Disk for FileDisk {
         Ok(self.file.close().await?)
     }
 }
+
+/// Turns the kernel's read-ahead off for this open of `file`
+/// ([`Disk::advise_random`]).
+///
+/// `POSIX_FADV_RANDOM`, over the whole file, as RocksDB and Pebble advise
+/// their tables. It holds for this open file description and no other, so it
+/// reaches every read made through the disk and none made through another
+/// open of the same file.
+///
+/// What it returns is not looked at. It is the error number itself rather
+/// than -1 and `errno`, and the only ones it has are a descriptor that is
+/// not open, a pipe, and advice it does not know, none of which an open
+/// table's file is. If it did fail, the file would be read as it was before
+/// the advice existed, which is no reason to refuse to open a table.
+#[cfg(target_os = "linux")]
+fn advise_random(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for the duration of the call, which
+    // takes nothing else but integers.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+    }
+}
+
+/// Elsewhere the kernel is left to read ahead as it likes.
+#[cfg(not(target_os = "linux"))]
+fn advise_random(_file: &File) {}
 
 /// Opens a file, creating it when the open is for writing.
 ///

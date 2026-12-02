@@ -25,7 +25,9 @@
 //! running hundreds of them. The second half is that it is not even one
 //! table's: the bytes go to the disk as the writer finishes each block, so
 //! what is held is a chunk of one output plus the index and filter the format
-//! makes the writer keep to the end.
+//! makes the writer keep to the end. Beside that, the merge holds the span it
+//! read ahead in each input it is in the middle of, which is a fixed size and
+//! not the output's.
 //!
 //! The second half is why the target here is megabytes rather than the
 //! kilobytes that would show the first. A target below the chunk a write
@@ -43,6 +45,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use roble::__private::COMPACTION_READAHEAD;
 use roble_format::batch::Batch;
 
 /// Bytes allocated and not yet freed.
@@ -162,7 +165,11 @@ async fn a_compaction_holds_part_of_one_output_table() {
     // 0.6 and not 0.25: at the moment one output ends and the next begins,
     // the bytes of the one closing and the buffer handed on to the one
     // opening are both alive, so the chunk is paid for twice over.
-    let allowed = target;
+    //
+    // Plus the span the merge reads its one input in, which is the same size
+    // whatever the target: an output held whole, three targets, would still
+    // be two over this.
+    let allowed = target + COMPACTION_READAHEAD;
     assert!(
         peak < allowed,
         "a compaction of {} outputs held {peak} bytes at once, against a {target} target and \
