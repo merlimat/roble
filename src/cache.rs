@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The caches of §8, and the CLOCK they evict with.
+//! The caches of §8, and the policies they evict with.
 //!
 //! **Caches belong to the thread, not the store.** A node runs hundreds of
 //! shards; a per-store budget would either waste memory on cold shards or
@@ -20,19 +20,23 @@
 //! thread share, and the budget is the thread's. The sharing needs no atomics
 //! because it never leaves the thread: it is `Rc` and `RefCell` throughout.
 //!
-//! So far it holds the **table cache** — open readers with their index and
-//! filter, bounded by count, since an open reader costs file descriptors as
-//! well as memory. The block cache goes beside it, keyed by file number and
-//! offset with a budget in bytes; [`crate::table`] already fetches blocks one
-//! at a time by handle, which is the seam it slots into.
+//! It holds two caches. The **table cache** keeps open readers with their
+//! index and filter, bounded by count, since an open reader costs file
+//! descriptors as well as memory. The **block cache** keeps decoded blocks,
+//! keyed by store, file number and offset, with a budget in bytes.
 //!
-//! Eviction is CLOCK rather than LRU, as encina's leaf cache is: a second
-//! chance bit per entry and a hand that sweeps, which costs one bit and no
-//! reordering on a hit. An LRU would have to move an entry on every read,
-//! which is a write to shared state for what is otherwise a pure read.
+//! The table cache evicts with CLOCK rather than LRU, as encina's leaf cache
+//! does: a second chance bit per entry and a hand that sweeps, which costs one
+//! bit and no reordering on a hit. An LRU would have to move an entry on every
+//! read, which is a write to shared state for what is otherwise a pure read.
+//!
+//! The block cache evicts with S3-FIFO ([`S3Fifo`]), which keeps that: a hit
+//! counts itself in the entry and moves nothing. What it adds is what a cache
+//! in front of the page cache needs. A block read once leaves soon, and a
+//! block read again stays through a run of blocks read once.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
@@ -117,15 +121,11 @@ struct Slot<K, V> {
     ///
     /// **Clear when an entry comes in**, so that something read once goes
     /// the first time the sweep reaches it and only a second read buys it a
-    /// reprieve. Set, as it used to be, it kept a block read once for two
-    /// sweeps, as long as one read again and again — and past memory that is
-    /// most of what a skewed run of lookups brings in. It cost twice: hot
-    /// blocks went out to make room for it, and by the time it went itself
-    /// its pages had left the page cache, which is what a miss here falls
-    /// through to. RocksDB's block cache gets the same effect by putting a
-    /// data block into its low-priority half until it is hit again. Clear,
-    /// a lookup past memory went to the device 4% less often, and YCSB C
-    /// past memory ran 4 to 10% faster (`bench/`).
+    /// reprieve. When this CLOCK was also the block cache's, coming in set
+    /// kept a block read once for two sweeps, and past memory that is most of
+    /// what a skewed run of lookups brings in; clearing it took a lookup past
+    /// memory to the device 4% less often. The block cache has since moved to
+    /// [`S3Fifo`], which takes the same idea further.
     referenced: bool,
 }
 
@@ -292,13 +292,263 @@ impl<K: Eq + Hash + Clone, V: Clone> Clock<K, V> {
     }
 }
 
+/// How much of the block cache's budget its small queue gets, in percent.
+///
+/// Five rather than the paper's ten, because five read less past memory
+/// (§8): at 128 to 352 MiB a lookup went to the device 1 to 3.5% less
+/// often, and at 8 MiB the two were level. Five was the lowest share
+/// measured.
+const SMALL_PERCENT: usize = 5;
+
+/// How many keys the ghost remembers at least, however few main holds.
+const GHOST_FLOOR: usize = 64;
+
+/// One block of an [`S3Fifo`], with what its queues need to know.
+struct Queued<K, V> {
+    key: K,
+    value: V,
+    cost: usize,
+    /// Hits since it came in, or since it last went round main, up to
+    /// three.
+    hits: u8,
+}
+
+/// The block cache's eviction: S3-FIFO (Yang et al., "FIFO queues are all you
+/// need for cache eviction", SOSP 2023), with a budget in bytes.
+///
+/// **Three queues.** A block comes into a small FIFO, a twentieth of the
+/// budget ([`SMALL_PERCENT`]). When it reaches the end of it, it moves on to
+/// the main queue if it was read while it waited, and otherwise leaves, its
+/// key kept in a ghost queue. A block that misses while its key is in the
+/// ghost comes back straight into main. Main is a FIFO with reinsertion: a
+/// block read since it last reached the end goes round again with one hit
+/// fewer, and one not read leaves. A hit counts itself in the block, up to
+/// three, and moves nothing.
+///
+/// **Why the block cache needs more than CLOCK.** A miss here falls through to
+/// the page cache, so a block both caches hold is memory spent twice. A
+/// lookup past memory brings in mostly blocks that are read once, and a CLOCK
+/// keeps each of those for about as long as the kernel keeps its pages; held
+/// twice, they push out the blocks that are read again. In the small queue a
+/// block read once leaves after a twentieth of the budget, while its pages
+/// are still in the page cache, and main keeps the blocks read again. A short
+/// probation alone is not enough, because a block that is read again only
+/// after it has left would never get in: when the lookups move to other keys,
+/// a cache that only promotes from probation keeps the old ones. The ghost is
+/// what lets the new ones in, on their second miss.
+///
+/// **A block already held stays where it is.** A scan's read-ahead holds
+/// every block it read, some of which the cache had already; such a block
+/// keeps its queue and its hits, and the copy held, with whatever summary a
+/// seek made for it. A table never changes under its file number, so the two
+/// copies are the same bytes.
+pub struct S3Fifo<K: Eq + Hash + Clone, V: Clone> {
+    slots: Vec<Option<Queued<K, V>>>,
+    free: Vec<usize>,
+    index: HashMap<K, usize, WordHash>,
+    /// Slots in the small queue, oldest first.
+    small: VecDeque<usize>,
+    /// Slots in main, oldest first.
+    main: VecDeque<usize>,
+    small_used: usize,
+    main_used: usize,
+    small_budget: usize,
+    budget: usize,
+    /// Keys the small queue let go, oldest first, each with how many it had
+    /// let go by then. It holds as many as main holds blocks, and at least
+    /// [`GHOST_FLOOR`].
+    ghost: VecDeque<(K, u64)>,
+    /// The keys the ghost still remembers, each with its latest entry's
+    /// count. A key let go again has two entries, and the older one, when it
+    /// leaves the ghost, must not take the newer with it; a key that came back
+    /// has none here, and its entry leaves the ghost in its turn.
+    ghosted: HashMap<K, u64, WordHash>,
+    /// How many keys the small queue has let go.
+    let_go: u64,
+    /// What the caches export, if anything, and which of the two this is
+    /// (`crate::metrics`).
+    metrics: Option<std::rc::Rc<crate::metrics::CacheMetrics>>,
+    which: usize,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> S3Fifo<K, V> {
+    /// A cache that holds `budget` bytes of entries.
+    pub fn new(budget: usize) -> Self {
+        S3Fifo {
+            slots: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::default(),
+            small: VecDeque::new(),
+            main: VecDeque::new(),
+            small_used: 0,
+            main_used: 0,
+            small_budget: budget / 100 * SMALL_PERCENT,
+            budget,
+            ghost: VecDeque::new(),
+            ghosted: HashMap::default(),
+            let_go: 0,
+            metrics: None,
+            which: 0,
+        }
+    }
+
+    /// Looks `key` up, counting a hit if it is there.
+    pub fn get(&mut self, key: &K) -> Option<V> {
+        let at = *self.index.get(key)?;
+        let queued = self.slots[at].as_mut()?;
+        queued.hits = (queued.hits + 1).min(3);
+        Some(queued.value.clone())
+    }
+
+    /// Adds `key`, evicting until it fits: into main if the ghost remembers
+    /// it, into the small queue if not, and nowhere if it is already held.
+    ///
+    /// An entry larger than the whole budget is **not** cached, as the
+    /// [`Clock`] does not cache one.
+    pub fn insert(&mut self, key: K, value: V, cost: usize) {
+        if cost > self.budget || self.index.contains_key(&key) {
+            return;
+        }
+        let to_main = self.ghosted.remove(&key).is_some();
+        self.make_room(cost);
+        let queued = Queued {
+            key: key.clone(),
+            value,
+            cost,
+            hits: 0,
+        };
+        let at = match self.free.pop() {
+            Some(at) => {
+                self.slots[at] = Some(queued);
+                at
+            }
+            None => {
+                self.slots.push(Some(queued));
+                self.slots.len() - 1
+            }
+        };
+        if to_main {
+            self.main.push_back(at);
+            self.main_used += cost;
+        } else {
+            self.small.push_back(at);
+            self.small_used += cost;
+        }
+        self.index.insert(key, at);
+        self.usage_changed();
+    }
+
+    /// Takes from the small queue while it is over its share, or main is
+    /// empty, and from main otherwise, until `need` more fits.
+    fn make_room(&mut self, need: usize) {
+        // Each step moves an entry from the small queue to main, sends one
+        // round main again with a hit fewer, or evicts one, so every entry
+        // goes within five steps. The bound is there so that a cache whose
+        // accounting has gone wrong overshoots its budget rather than spins.
+        let limit = (self.small.len() + self.main.len()) * 5 + 1;
+        let mut steps = 0;
+        while self.used() + need > self.budget && steps < limit {
+            steps += 1;
+            if !self.small.is_empty()
+                && (self.small_used >= self.small_budget || self.main.is_empty())
+            {
+                self.take_small();
+            } else {
+                self.take_main();
+            }
+        }
+    }
+
+    /// The small queue's oldest entry moves on to main if it was read while
+    /// it waited, and otherwise leaves, its key into the ghost.
+    fn take_small(&mut self) {
+        let at = self.small.pop_front().expect("called with entries");
+        let queued = self.slots[at].as_mut().expect("a queued slot is held");
+        self.small_used -= queued.cost;
+        if queued.hits > 0 {
+            queued.hits = 0;
+            self.main_used += queued.cost;
+            self.main.push_back(at);
+            return;
+        }
+        let gone = self.slots[at].take().expect("just looked at");
+        self.index.remove(&gone.key);
+        self.free.push(at);
+        self.evicted();
+        self.let_go += 1;
+        self.ghosted.insert(gone.key.clone(), self.let_go);
+        self.ghost.push_back((gone.key, self.let_go));
+        let room = self.main.len().max(GHOST_FLOOR);
+        while self.ghost.len() > room {
+            let (key, count) = self.ghost.pop_front().expect("longer than room");
+            if self.ghosted.get(&key) == Some(&count) {
+                self.ghosted.remove(&key);
+            }
+        }
+    }
+
+    /// Main's oldest entry goes round again with a hit fewer if it has any,
+    /// and otherwise leaves.
+    fn take_main(&mut self) {
+        let at = self.main.pop_front().expect("called with entries");
+        let queued = self.slots[at].as_mut().expect("a queued slot is held");
+        if queued.hits > 0 {
+            queued.hits -= 1;
+            self.main.push_back(at);
+            return;
+        }
+        let gone = self.slots[at].take().expect("just looked at");
+        self.main_used -= gone.cost;
+        self.index.remove(&gone.key);
+        self.free.push(at);
+        self.evicted();
+    }
+
+    /// Counts an eviction, for whatever is recording.
+    fn evicted(&self) {
+        if let Some((_, _, evictions)) = self.metrics.as_ref().map(|m| m.of(self.which)) {
+            evictions.add(1);
+        }
+    }
+
+    /// Restates what the cache holds, for whatever is recording.
+    fn usage_changed(&self) {
+        if let Some((usage, _, _)) = self.metrics.as_ref().map(|m| m.of(self.which)) {
+            usage.set(self.used() as i64);
+        }
+    }
+
+    /// Records the handles this cache reports through, and its budget.
+    #[cfg(feature = "opentelemetry")]
+    pub(crate) fn record_into(
+        &mut self,
+        metrics: std::rc::Rc<crate::metrics::CacheMetrics>,
+        which: usize,
+    ) {
+        let (_, limit, _) = metrics.of(which);
+        limit.set(self.budget as i64);
+        self.metrics = Some(metrics);
+        self.which = which;
+    }
+
+    /// How many entries it holds.
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    /// How much of the budget is spent.
+    pub fn used(&self) -> usize {
+        self.small_used + self.main_used
+    }
+}
+
 /// The table cache's shape: a CLOCK of open readers, shared by `Rc`.
 type TableClock<F> = Rc<RefCell<Clock<TableKey, Rc<OpenTable<<F as Fs>::Disk>>>>>;
 
 /// The block cache's shape. Not parameterised by the filesystem: a block is
 /// bytes, and keeping it that way is what stops a cycle — the table cache
 /// holds open tables, and an open table holds one of these.
-type BlockClock = Rc<RefCell<Clock<BlockKey, Rc<HeldBlock>>>>;
+type SharedBlocks = Rc<RefCell<S3Fifo<BlockKey, Rc<HeldBlock>>>>;
 
 /// A block's decoded bytes as the cache holds them, with the summary of its
 /// restart keys once a seek has been in it.
@@ -387,7 +637,7 @@ struct BlockKey {
 /// taking one per call: a table belongs to exactly one store.
 #[derive(Clone)]
 pub struct BlockCache {
-    clock: BlockClock,
+    blocks: SharedBlocks,
     store: u64,
 }
 
@@ -398,17 +648,18 @@ impl BlockCache {
     /// that way, so what is cached is no longer the bytes that came off the
     /// disk (§8).
     pub fn get(&self, file_num: u64, offset: u64) -> Option<Rc<HeldBlock>> {
-        self.clock.borrow_mut().get(&BlockKey {
+        self.blocks.borrow_mut().get(&BlockKey {
             store: self.store,
             file_num,
             offset,
         })
     }
 
-    /// Keeps a decoded block, evicting until it fits.
+    /// Keeps a decoded block, evicting until it fits, unless it is held
+    /// already ([`S3Fifo`]).
     pub fn hold(&self, file_num: u64, offset: u64, block: Rc<HeldBlock>) {
         let cost = block.bytes.len();
-        self.clock.borrow_mut().insert(
+        self.blocks.borrow_mut().insert(
             BlockKey {
                 store: self.store,
                 file_num,
@@ -421,12 +672,12 @@ impl BlockCache {
 
     /// How many bytes of blocks are held, across every store.
     pub fn bytes_held(&self) -> usize {
-        self.clock.borrow().used()
+        self.blocks.borrow().used()
     }
 
     /// How many blocks are held, across every store.
     pub fn len(&self) -> usize {
-        self.clock.borrow().len()
+        self.blocks.borrow().len()
     }
 
     /// Whether it holds none.
@@ -441,7 +692,7 @@ impl BlockCache {
 /// budget, which is the point (§8).
 pub struct Caches<F: Fs = crate::FileFs> {
     tables: TableClock<F>,
-    blocks: BlockClock,
+    blocks: SharedBlocks,
     next_store: Rc<std::cell::Cell<u64>>,
     /// What the caches themselves export, held so a clone shares it.
     metrics: Rc<crate::metrics::CacheMetrics>,
@@ -493,7 +744,7 @@ impl std::fmt::Debug for BlockCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockCache")
             .field("store", &self.store)
-            .field("clock", &*self.clock.borrow())
+            .field("blocks", &*self.blocks.borrow())
             .finish()
     }
 }
@@ -509,12 +760,25 @@ impl<K: Eq + Hash + Clone, V: Clone> std::fmt::Debug for Clock<K, V> {
     }
 }
 
+/// What it holds against its budget, and how much of that is the small
+/// queue's: not the entries themselves.
+impl<K: Eq + Hash + Clone, V: Clone> std::fmt::Debug for S3Fifo<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Fifo")
+            .field("len", &self.len())
+            .field("used", &self.used())
+            .field("small_used", &self.small_used)
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<F: Fs> Caches<F> {
     /// Caches holding `open_tables` readers and `block_bytes` of blocks.
     pub fn new(open_tables: usize, block_bytes: usize) -> Self {
         Caches {
             tables: Rc::new(RefCell::new(Clock::new(open_tables))),
-            blocks: Rc::new(RefCell::new(Clock::new(block_bytes))),
+            blocks: Rc::new(RefCell::new(S3Fifo::new(block_bytes))),
             next_store: Rc::new(std::cell::Cell::new(0)),
             metrics: Rc::new(crate::metrics::CacheMetrics::default()),
         }
@@ -547,7 +811,7 @@ impl<F: Fs> Caches<F> {
     /// One store's view of the block cache.
     pub(crate) fn blocks(&self, store: u64) -> BlockCache {
         BlockCache {
-            clock: Rc::clone(&self.blocks),
+            blocks: Rc::clone(&self.blocks),
             store,
         }
     }
@@ -817,5 +1081,373 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c.used(), 40, "used {} after replacing one entry", c.used());
         assert_eq!(c.get(&1), Some(7));
+    }
+
+    #[test]
+    fn a_clock_prints_what_it_holds_against_its_budget() {
+        let mut c: Clock<u32, u32> = Clock::new(100);
+        c.insert(1, 1, 40);
+        let printed = format!("{c:?}");
+        for part in ["len: 1", "used: 40", "budget: 100"] {
+            assert!(printed.contains(part), "{part} in {printed}");
+        }
+    }
+
+    impl<K: Eq + Hash + Clone + std::fmt::Debug, V: Clone> S3Fifo<K, V> {
+        /// Checks that the bookkeeping agrees with itself: every held entry
+        /// is in exactly one queue, once, under the key that finds it; the
+        /// byte counts are the entries' costs; and nothing the ghost
+        /// remembers is held.
+        fn check(&self) {
+            let mut seen = vec![false; self.slots.len()];
+            for (queue, used) in [(&self.small, self.small_used), (&self.main, self.main_used)] {
+                let mut sum = 0;
+                for &at in queue {
+                    assert!(!seen[at], "slot {at} is queued twice");
+                    seen[at] = true;
+                    let queued = self.slots[at].as_ref().expect("a queued slot is held");
+                    assert_eq!(self.index.get(&queued.key), Some(&at), "{:?}", queued.key);
+                    assert!(queued.hits <= 3, "{} hits", queued.hits);
+                    sum += queued.cost;
+                }
+                assert_eq!(sum, used, "the queue's bytes");
+            }
+            assert_eq!(self.index.len(), self.small.len() + self.main.len());
+            for &at in &self.free {
+                assert!(self.slots[at].is_none() && !seen[at], "slot {at} is free");
+            }
+            assert_eq!(self.free.len() + self.index.len(), self.slots.len());
+            let used = self.used();
+            assert!(used <= self.budget, "{used} over {}", self.budget);
+            let in_ghost: std::collections::HashSet<&(K, u64)> = self.ghost.iter().collect();
+            for (key, count) in &self.ghosted {
+                assert!(!self.index.contains_key(key), "{key:?} held and ghosted");
+                assert!(in_ghost.contains(&(key.clone(), *count)), "{key:?}");
+            }
+        }
+    }
+
+    /// The keys each of an `S3Fifo`'s queues holds, oldest first, with their
+    /// hits; checked first.
+    #[allow(clippy::type_complexity)]
+    fn queues(c: &S3Fifo<u32, u32>) -> (Vec<(u32, u8)>, Vec<(u32, u8)>) {
+        c.check();
+        let keys = |q: &VecDeque<usize>| {
+            q.iter()
+                .map(|&at| {
+                    let queued = c.slots[at].as_ref().expect("held");
+                    (queued.key, queued.hits)
+                })
+                .collect()
+        };
+        (keys(&c.small), keys(&c.main))
+    }
+
+    /// A block read while it waits in the small queue moves on to main when
+    /// it reaches the end; one nobody read leaves, and the ghost keeps its
+    /// key. Nothing leaves before the budget is spent.
+    #[test]
+    fn s3fifo_moves_a_block_read_while_small_to_main_and_lets_go_of_one_not_read() {
+        // Room for 200 entries, the small queue's share of it ten.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(2000);
+        for k in 0..200 {
+            c.insert(k, k, 10);
+        }
+        let (small, main) = queues(&c);
+        assert_eq!(
+            (small.len(), main.len()),
+            (200, 0),
+            "all of it comes in small"
+        );
+        assert_eq!(c.get(&0), Some(0));
+        c.insert(200, 200, 10);
+        let (small, main) = queues(&c);
+        assert_eq!(
+            main,
+            vec![(0, 0)],
+            "read while small, on to main, hits spent"
+        );
+        assert_eq!(small.first(), Some(&(2, 0)));
+        assert_eq!(c.get(&1), None, "never read, gone");
+        assert_eq!(c.ghosted.get(&1), Some(&1), "and remembered");
+        assert_eq!((c.len(), c.used()), (200, 2000));
+    }
+
+    /// A key the ghost remembers comes back straight into main, and the
+    /// ghost forgets it; a key it does not comes into the small queue.
+    #[test]
+    fn s3fifo_brings_a_key_the_ghost_remembers_straight_into_main() {
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(2000);
+        for k in 0..201 {
+            c.insert(k, k, 10);
+        }
+        assert_eq!(c.get(&0), None, "let go to the ghost");
+        c.insert(0, 0, 10);
+        let (small, main) = queues(&c);
+        assert_eq!(main, vec![(0, 0)], "back into main");
+        assert!(!c.ghosted.contains_key(&0), "and no longer a ghost");
+        c.insert(500, 500, 10);
+        let (small_after, _) = queues(&c);
+        assert_eq!(
+            small_after.last(),
+            Some(&(500, 0)),
+            "a stranger comes in small"
+        );
+        assert_eq!(small_after.len(), small.len());
+    }
+
+    /// Main is a FIFO with reinsertion: a block read since it last reached
+    /// the end goes round again with a hit fewer, hits counting up to three;
+    /// one not read leaves, without a ghost, and starts over in the small
+    /// queue if it comes back. Main is taken from only while the small queue
+    /// is under its share, here while it is empty.
+    #[test]
+    fn s3fifo_sends_a_main_block_read_since_round_again_with_a_hit_fewer() {
+        // A share of 5 bytes, under any one entry.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(100);
+        for k in [0, 1, 2] {
+            c.insert(k, k, 30);
+            assert_eq!(c.get(&k), Some(k));
+        }
+        c.insert(3, 3, 10);
+        // Over the budget: 0, 1 and 2 were read, so move on, and 3 goes.
+        c.insert(4, 4, 10);
+        assert_eq!(c.get(&3), None);
+        // 3 comes back into main, taking 4 out of the small queue for it.
+        c.insert(3, 3, 10);
+        let (small, main) = queues(&c);
+        assert!(small.is_empty(), "{small:?}");
+        assert_eq!(main, vec![(0, 0), (1, 0), (2, 0), (3, 0)]);
+        for _ in 0..4 {
+            assert_eq!(c.get(&0), Some(0));
+        }
+        assert_eq!(c.get(&1), Some(1));
+        let (_, main) = queues(&c);
+        assert_eq!((main[0], main[1]), ((0, 3), (1, 1)), "three hits at most");
+
+        // 4 comes back into main too, and main makes room for it: 0 and 1
+        // go round, 2 goes.
+        c.insert(4, 4, 10);
+        let (_, main) = queues(&c);
+        assert_eq!(main, vec![(3, 0), (0, 2), (1, 0), (4, 0)]);
+        assert_eq!(c.get(&2), None);
+        assert!(!c.ghosted.contains_key(&2), "main keeps no ghosts");
+
+        // 2 starts over in the small queue, and main makes room for it: 3
+        // goes, 0 round again, 1 goes.
+        c.insert(2, 2, 50);
+        let (small, main) = queues(&c);
+        assert_eq!(small, vec![(2, 0)]);
+        assert_eq!(main, vec![(4, 0), (0, 1)]);
+    }
+
+    /// The small queue gives up its oldest once it holds its share, not only
+    /// once it holds more.
+    #[test]
+    fn s3fifo_takes_from_the_small_queue_once_it_holds_its_share() {
+        // A share of 5 bytes.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(100);
+        c.insert(0, 0, 50);
+        assert_eq!(c.get(&0), Some(0));
+        c.insert(1, 1, 50);
+        c.insert(2, 2, 5);
+        let (small, main) = queues(&c);
+        assert_eq!(
+            (small, main),
+            (vec![(2, 0)], vec![(0, 0)]),
+            "5 bytes, its share"
+        );
+        c.insert(3, 3, 50);
+        let (small, main) = queues(&c);
+        assert_eq!((small, main), (vec![(3, 0)], vec![(0, 0)]), "2 went, not 0");
+    }
+
+    /// With main empty, the small queue gives up its oldest under its share
+    /// too: there is nothing else to take.
+    #[test]
+    fn s3fifo_takes_from_the_small_queue_under_its_share_while_main_is_empty() {
+        // A share of 50 bytes.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(1000);
+        c.insert(0, 0, 40);
+        c.insert(1, 1, 970);
+        let (small, main) = queues(&c);
+        assert_eq!((small, main), (vec![(1, 0)], vec![]));
+    }
+
+    /// A block held already stays where it is, with its hits and the copy
+    /// held: a scan's read-ahead holds every block it reads, and one it
+    /// re-reads is the same bytes.
+    #[test]
+    fn s3fifo_keeps_a_block_it_holds_where_it_is() {
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(1000);
+        c.insert(1, 10, 40);
+        c.insert(2, 20, 40);
+        assert_eq!(c.get(&1), Some(10));
+        c.insert(1, 11, 40);
+        let (small, _) = queues(&c);
+        assert_eq!(small, vec![(1, 1), (2, 0)], "the same place, the same hits");
+        assert_eq!(c.get(&1), Some(10), "the copy held");
+        assert_eq!((c.len(), c.used()), (2, 80));
+    }
+
+    /// The point of the small queue: a long run of blocks read once, as a
+    /// lookup past memory brings in, goes through it and leaves main, and
+    /// the blocks read again there, alone.
+    #[test]
+    fn s3fifo_lets_a_run_of_blocks_read_once_go_without_touching_main() {
+        // Room for 100 entries; the small queue's share is five.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(1000);
+        for k in 0..50 {
+            c.insert(k, k, 10);
+            assert_eq!(c.get(&k), Some(k));
+        }
+        for k in 1000..3000 {
+            c.insert(k, k, 10);
+        }
+        for k in 0..50 {
+            assert_eq!(c.get(&k), Some(k), "{k} was read again and is gone");
+        }
+        let (small, main) = queues(&c);
+        assert_eq!((small.len(), main.len()), (50, 50));
+    }
+
+    /// The point of the ghost: when the lookups move to other blocks, read
+    /// again only after the small queue would have let them go, the new
+    /// blocks take main over from the old. A cache that only promoted from
+    /// its small queue would keep the old ones for good.
+    #[test]
+    fn s3fifo_takes_main_over_for_blocks_the_lookups_move_to() {
+        // Room for 100 entries; the small queue's share is five.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(1000);
+        let read = |c: &mut S3Fifo<u32, u32>, keys: std::ops::Range<u32>| {
+            for k in keys {
+                if c.get(&k).is_none() {
+                    c.insert(k, k, 10);
+                }
+            }
+        };
+        // 80 blocks read again and again, among blocks read once, fill main.
+        for round in 0..4 {
+            read(&mut c, 0..80);
+            read(&mut c, 2000 + round * 50..2050 + round * 50);
+        }
+        let (_, main) = queues(&c);
+        assert_eq!(main.len(), 80, "{main:?}");
+        assert!(main.iter().all(|&(k, _)| k < 80), "{main:?}");
+        // The lookups move to 80 others, each read again only after the
+        // small queue has let it go.
+        for _ in 0..6 {
+            read(&mut c, 1000..1080);
+        }
+        assert!(
+            (1000..1080).all(|k| c.get(&k).is_some()),
+            "the new blocks are held"
+        );
+        let old = (0..80).filter(|k| c.get(k).is_some()).count();
+        assert!(old <= 20, "{old} old blocks in the room the new left");
+        c.check();
+    }
+
+    /// A key let go, back, and let go again has two entries in the ghost.
+    /// The older one leaving must not take the ghost's memory of the newer.
+    #[test]
+    fn s3fifo_forgets_a_ghost_entry_without_the_key_let_go_after_it() {
+        // No small share: every new key into a full cache lets the oldest
+        // small one go.
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(10);
+        for k in 0..11 {
+            c.insert(k, k, 1);
+        }
+        assert_eq!(c.ghost.front(), Some(&(0, 1)));
+        c.insert(0, 0, 1);
+        let (_, main) = queues(&c);
+        assert_eq!(main, vec![(0, 0)]);
+        // Out of main, which leaves no ghost, and in again as a stranger.
+        c.take_main();
+        c.insert(0, 0, 1);
+        // Nine more let 2 to 10 go, and the tenth 0 again.
+        for k in 11..21 {
+            c.insert(k, k, 1);
+        }
+        assert_eq!(c.ghosted.get(&0), Some(&12), "let go a second time");
+        // Enough keys after it that the first entry for 0 leaves the ghost.
+        for k in 21..74 {
+            c.insert(k, k, 1);
+        }
+        assert_eq!(c.ghost.len(), GHOST_FLOOR, "the ghost's floor");
+        assert!(!c.ghost.contains(&(0, 1)), "the first entry has left");
+        c.insert(0, 0, 1);
+        let (_, main) = queues(&c);
+        assert_eq!(main, vec![(0, 0)], "the second one still brings it back");
+    }
+
+    /// A budget too small for the small queue to have a share still works:
+    /// the oldest small entry goes, or moves on if it was read.
+    #[test]
+    fn s3fifo_works_with_a_share_that_rounds_to_nothing() {
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(50);
+        for k in 0..5 {
+            c.insert(k, k, 10);
+        }
+        assert_eq!(c.get(&0), Some(0));
+        c.insert(5, 5, 10);
+        let (small, main) = queues(&c);
+        assert_eq!(main, vec![(0, 0)]);
+        assert_eq!(small, vec![(2, 0), (3, 0), (4, 0), (5, 0)]);
+
+        let mut none: S3Fifo<u32, u32> = S3Fifo::new(0);
+        none.insert(1, 1, 1);
+        assert_eq!((none.len(), none.get(&1)), (0, None));
+        let mut one: S3Fifo<u32, u32> = S3Fifo::new(1);
+        one.insert(1, 1, 1);
+        one.insert(2, 2, 1);
+        assert_eq!((one.get(&1), one.get(&2)), (None, Some(2)));
+    }
+
+    /// As the CLOCK: better not to cache one oversized entry than to evict
+    /// everything else for it.
+    #[test]
+    fn s3fifo_does_not_cache_an_entry_larger_than_its_budget() {
+        let mut c: S3Fifo<u32, u32> = S3Fifo::new(10);
+        c.insert(1, 1, 4);
+        c.insert(2, 2, 99);
+        assert_eq!(c.get(&2), None);
+        assert_eq!(
+            c.get(&1),
+            Some(1),
+            "and it evicted nothing to find that out"
+        );
+    }
+
+    /// Any mix of inserts and lookups, at budgets from nothing to a few
+    /// hundred entries: the bookkeeping agrees with itself after every step,
+    /// and a lookup answers with the value its key came in with.
+    #[test]
+    fn s3fifo_keeps_its_books_through_any_mix() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for budget in [0, 1, 37, 100, 1_000, 5_000] {
+            let mut c: S3Fifo<u32, u32> = S3Fifo::new(budget);
+            let mut came_in = HashMap::new();
+            for step in 0..20_000u32 {
+                let key = next(400) as u32;
+                if next(3) == 0 {
+                    if let Some(value) = c.get(&key) {
+                        assert_eq!(Some(&value), came_in.get(&key), "{key}");
+                    }
+                } else if !c.index.contains_key(&key) {
+                    c.insert(key, step, 1 + next(40) as usize);
+                    came_in.insert(key, step);
+                } else {
+                    c.insert(key, u32::MAX, 1);
+                }
+                c.check();
+            }
+        }
     }
 }
