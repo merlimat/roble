@@ -748,6 +748,52 @@ async fn a_range_reads_what_a_btreemap_range_reads_for_every_kind_of_bound() {
     }
 }
 
+/// A scan going backward through versions whose values Pebble put in value
+/// blocks, which it reads.
+///
+/// Pebble moves the value of a key's older version into a value block when
+/// a table holds more than one version of it, as one written with a
+/// snapshot open does. Going forward a scan takes the newest version first
+/// and never reads an older one's value; going backward the versions arrive
+/// oldest first, and each is read as it is passed, the newer then replacing
+/// it. `db-obsolete`'s two tables each hold one such value, the older
+/// version of `overwritten`.
+#[compio::test]
+async fn a_reverse_scan_reads_the_values_pebble_put_in_value_blocks() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/db-obsolete");
+    for name in ["000006.sst", "000007.sst"] {
+        let bytes = std::fs::read(fixture.join(name)).expect("read the fixture");
+        let table = roble_format::sst::Table::open(&bytes).expect("open the table");
+        let value_blocks = table.value_blocks().expect("value blocks");
+        assert_eq!(value_blocks.len(), 1, "{name}: the value block this reads");
+    }
+
+    let (env, dir) = load("db-obsolete").await;
+    let db = roble::open(&env, &dir).await.expect("open");
+    let mut scan = db.range(..).expect("scan");
+    scan.last().await.expect("last");
+    let mut backward = Vec::new();
+    while scan.is_valid() {
+        backward.push((
+            hex(scan.key()),
+            String::from_utf8_lossy(scan.value()).into_owned(),
+        ));
+        scan.prev().await.expect("prev");
+    }
+    backward.reverse();
+    // What Pebble's own reader found when the generator reopened the store.
+    let live = [
+        ("l0-alive", "old-l0-alive"),
+        ("l0-overwritten", "new-l0-overwritten"),
+        ("l0-range-3", "old-l0-range-3"),
+        ("l6-alive", "old-l6-alive"),
+        ("l6-overwritten", "new-l6-overwritten"),
+        ("l6-range-3", "old-l6-range-3"),
+    ]
+    .map(|(k, v)| (hex(k.as_bytes()), v.to_string()));
+    assert_eq!(backward, live);
+}
+
 /// Opens the store at `dir` with no automatic compactions, so a test decides
 /// which level each table ends up in.
 async fn open_manual(env: &SimEnv, dir: &Path) -> roble::Db<SimFs> {
