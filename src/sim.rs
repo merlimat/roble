@@ -135,6 +135,10 @@ struct State {
     /// is no place to inject a failure, and counting it would move every
     /// operation after it.
     advised_random: std::collections::BTreeSet<PathBuf>,
+    /// The bytes disks were told would be read soon ([`Disk::prefetch`]), in
+    /// the order they were told: the file, the offset and the length. Not
+    /// operations, for the reasons `advised_random` is not.
+    prefetched: Vec<(PathBuf, u64, u64)>,
 }
 
 impl State {
@@ -201,6 +205,19 @@ impl SimFs {
     /// read at random ([`Disk::advise_random`]).
     pub fn advised_random(&self, path: &Path) -> bool {
         self.state.borrow().advised_random.contains(path)
+    }
+
+    /// The bytes a disk opened on `path` has been told will be read soon
+    /// ([`Disk::prefetch`]), as offsets and lengths, in the order it was
+    /// told.
+    pub fn prefetched(&self, path: &Path) -> Vec<(u64, u64)> {
+        let state = self.state.borrow();
+        state
+            .prefetched
+            .iter()
+            .filter(|(p, _, _)| p == path)
+            .map(|&(_, offset, len)| (offset, len))
+            .collect()
     }
 
     /// Makes the `n`th operation from now fail, counting from one.
@@ -611,6 +628,14 @@ impl Disk for SimDisk {
             .borrow_mut()
             .advised_random
             .insert(self.path.clone());
+    }
+
+    fn prefetch(&self, offset: u64, len: u64) {
+        self.fs
+            .state
+            .borrow_mut()
+            .prefetched
+            .push((self.path.clone(), offset, len));
     }
 
     async fn sync(&self, _class: ()) -> Result<()> {

@@ -368,11 +368,21 @@ impl<D: Disk> OpenTable<D> {
     /// window that turns out to be wasted costs the cache a few blocks it
     /// would have held soon enough.
     ///
+    /// With `prefetch`, a window that had to be read also asks the disk for
+    /// the bytes after it ([`Self::prefetch_after`]), so that the next window
+    /// is on its way while the scan walks this one.
+    ///
     /// A read's path only. A compaction reads each block once and never comes
     /// back, so filling the cache for it would spend the budget on blocks
     /// nobody asks for twice (`Caching`); it reads ahead through
     /// [`Self::block_once`] instead.
-    async fn block_at(&self, at: usize, ahead: usize, back: bool) -> Result<Rc<HeldBlock>> {
+    async fn block_at(
+        &self,
+        at: usize,
+        ahead: usize,
+        back: bool,
+        prefetch: bool,
+    ) -> Result<Rc<HeldBlock>> {
         let handle = self.index[at].handle;
         if let Some(held) = self.blocks.get(self.file_num, handle.offset) {
             self.looked(Caching::Keep, crate::metrics::BLOCK_HIT);
@@ -397,6 +407,9 @@ impl<D: Disk> OpenTable<D> {
         }
 
         let raw = self.read_run(first, last).await?;
+        if prefetch {
+            self.prefetch_after(last);
+        }
         let from = self.index[first].handle.offset;
         let mut wanted = None;
         for i in first..=last {
@@ -474,6 +487,26 @@ impl<D: Disk> OpenTable<D> {
             raw,
         }));
         Ok(block)
+    }
+
+    /// Asks the disk for the data blocks after the one at index position
+    /// `last`, up to [`PREFETCH`] bytes of them, and returns without waiting
+    /// for them ([`Disk::prefetch`]).
+    ///
+    /// What a long forward scan does after each window it reads. A table is
+    /// read with the kernel's read-ahead turned off ([`Disk::advise_random`]),
+    /// so without it every window would be a wait on the device, while the
+    /// kernel used to have the next ones read before they were asked for.
+    /// Nothing past the last data block is asked for: what follows it was
+    /// read when the table was opened.
+    fn prefetch_after(&self, last: usize) {
+        let after = self.index[last].handle;
+        let end = self.index[self.index.len() - 1].handle;
+        let from = after.offset + after.span_len();
+        let to = (end.offset + end.span_len()).min(from + PREFETCH);
+        if from < to {
+            self.disk.prefetch(from, to - from);
+        }
     }
 
     /// Reads the data blocks at index positions `first..=last` in one call.
@@ -854,6 +887,11 @@ pub struct TableIter<D: Disk> {
     /// two blocks would pay for a window it never reads. Only a crossing that
     /// follows a crossing in the same direction says the rest of the table is
     /// wanted, and says which end of it.
+    ///
+    /// Past [`READAHEAD_MAX`] it counts on, by the bytes of each block it
+    /// crosses, to [`PREFETCH_AFTER`] more: windows stay at the ceiling, and
+    /// a scan going forward that has walked that far asks for the bytes after
+    /// each window it reads.
     ahead: usize,
     ahead_back: bool,
     /// What a compaction's last read brought in past the block it was for,
@@ -872,6 +910,20 @@ pub struct TableIter<D: Disk> {
 /// `roble_format`'s writer aims at.
 const READAHEAD_FIRST: usize = 64 * 1024;
 const READAHEAD_MAX: usize = 256 * 1024;
+
+/// How far a scan walks forward at full windows before each window it reads
+/// asks for the bytes after it ([`OpenTable::prefetch_after`]), and how many
+/// it asks for.
+///
+/// A window past the first full one is further than a short scan walks:
+/// asking from the first full window on read nearly twice a short scan's
+/// device bytes. And 4 MiB is as far ahead as the asks had to reach for a
+/// long scan to stop waiting on the device, where 1 MiB still left it
+/// waiting (§8). The kernel reads no more of one ask than the larger of the
+/// disk's `read_ahead_kb` and `max_sectors_kb`, so on a disk set up with less
+/// than this, the asks reach only that far.
+const PREFETCH_AFTER: usize = READAHEAD_MAX;
+const PREFETCH: u64 = 4 << 20;
 
 /// What a compaction reads in one call: its next blocks, while they sit
 /// together in the file and fit this.
@@ -1014,6 +1066,9 @@ impl<D: Disk> TableIter<D> {
         let back = match self.bytes {
             Some(_) if at == self.at + 1 => Some(false),
             Some(_) if at + 1 == self.at => Some(true),
+            // Nothing loaded yet, but a walk carrying on from the table
+            // before ([`Self::first_onward`]).
+            None if self.ahead > 0 => Some(false),
             _ => None,
         };
         if self.caching == Caching::Discard {
@@ -1029,10 +1084,20 @@ impl<D: Disk> TableIter<D> {
             Some(b) if b == self.ahead_back => self.ahead,
             _ => 0,
         };
-        self.bytes = Some(self.table.block_at(at, ahead, back == Some(true)).await?);
+        let prefetch = back == Some(false) && ahead >= READAHEAD_MAX + PREFETCH_AFTER;
+        self.bytes = Some(
+            self.table
+                .block_at(at, ahead.min(READAHEAD_MAX), back == Some(true), prefetch)
+                .await?,
+        );
         match back {
             Some(b) => {
-                self.ahead = (ahead.max(READAHEAD_FIRST / 2) * 2).min(READAHEAD_MAX);
+                self.ahead = if ahead >= READAHEAD_MAX {
+                    (ahead + self.table.index[at].handle.span_len() as usize)
+                        .min(READAHEAD_MAX + PREFETCH_AFTER)
+                } else {
+                    (ahead.max(READAHEAD_FIRST / 2) * 2).min(READAHEAD_MAX)
+                };
                 self.ahead_back = b;
             }
             None => self.ahead = 0,
@@ -1054,6 +1119,28 @@ impl<D: Disk> TableIter<D> {
             self.next().await?;
         }
         Ok(())
+    }
+
+    /// What this iterator reads ahead walking forward, for the iterator of
+    /// the next table to carry on from ([`Self::first_onward`]); nothing if
+    /// its last step was back.
+    pub(crate) fn ahead_onward(&self) -> usize {
+        if self.ahead_back { 0 } else { self.ahead }
+    }
+
+    /// Positions on the table's first entry, as [`Self::first`] does, for a
+    /// scan that walked forward off the end of the table before it, carrying
+    /// on from that table's iterator's [`Self::ahead_onward`].
+    ///
+    /// So the first block is read as the next block of the walk would be,
+    /// with the window and the blocks ahead of it that the walk had built up,
+    /// rather than alone, as a seek's is. A scan through a level's tables
+    /// would otherwise start its read-ahead over at each of them, a block at
+    /// a time, and wait on the device for every step of that.
+    pub(crate) async fn first_onward(&mut self, ahead: usize) -> Result<()> {
+        self.ahead = ahead;
+        self.ahead_back = false;
+        self.first().await
     }
 
     /// Positions on the table's last entry.

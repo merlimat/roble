@@ -273,6 +273,20 @@ pub trait Disk: Sized + 'static {
     /// default ignores it.
     fn advise_random(&self) {}
 
+    /// Says that the `len` bytes at `offset` will be read soon, so that the
+    /// disk may start reading them now and the read that wants them finds
+    /// them waiting.
+    ///
+    /// What a long forward scan asks for the bytes after each window it reads
+    /// (§8). A table is advised random ([`Disk::advise_random`]), so nothing
+    /// else reads ahead of a scan, and each of its windows would otherwise be
+    /// a wait on the device. Pebble asks the same of its tables with
+    /// `readahead(2)`.
+    ///
+    /// A hint, like [`Disk::advise_random`]: a disk is free to ignore it, and
+    /// it cannot fail. The default ignores it.
+    fn prefetch(&self, _offset: u64, _len: u64) {}
+
     /// Makes every finished write durable, and the file's length.
     fn sync(&self, class: Self::Class) -> impl Future<Output = Result<()>>;
 

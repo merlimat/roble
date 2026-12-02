@@ -29,7 +29,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
 
 use roble::sim::{SimEnv, SimFs};
-use roble::{Comparison, Disk, Fs, GetBuf, Options, Scan, WriteBuf};
+use roble::{Caches, Comparison, Disk, Fs, GetBuf, Options, Scan, WriteBuf};
 use roble_format::batch::Batch;
 use roble_format::sst::WriterOptions;
 
@@ -1012,6 +1012,107 @@ async fn a_lower_at_the_first_key_of_a_table_reads_nothing_of_that_table() {
     let read = fs.bytes_read() - before;
     assert_eq!(found.map(|f| f.key), Some(b"k49".to_vec()), "lower");
     assert_eq!(read, 0, "the lower read {read} bytes of the table after");
+}
+
+/// A scan going forward through a level carries the read-ahead it built up
+/// in one table into the next: of each table after the first, the first block
+/// it reads comes with a whole window, and the blocks after that window are
+/// asked for at once ([`Disk::prefetch`]). The first table, which the scan
+/// was sought into, starts from a block at a time, and asks for the blocks
+/// ahead only once it has walked a further window past its first whole one.
+///
+/// So does a table the scan is sought to afterwards, though the level waits
+/// at it with the last table's iterator, which had read ahead the most: a
+/// short walk from there asks for nothing.
+///
+/// Values a generator's, so that the compression the levels below L0 use
+/// leaves each 16 KiB block about that size. The tables of L1 are half a MiB
+/// each from twice that. The block cache holds a MiB, so that the walk after
+/// the seek reads its blocks again rather than finding them all cached.
+#[compio::test]
+async fn a_scan_carries_its_read_ahead_from_table_to_table() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let options = || {
+        Options::new()
+            .create_if_missing(true)
+            .disable_automatic_compactions(true)
+            .target_file_size(512 << 10)
+    };
+    let tables = {
+        let db = roble::open_with(&env, &dir, options()).await.expect("open");
+        let mut batch = Batch::new();
+        let mut value = [0u8; 200];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..40_000 {
+            for b in &mut value {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            batch
+                .put(format!("k{i:06}").as_bytes(), &value)
+                .expect("put");
+        }
+        db.write_raw(&mut batch, true).await.expect("write");
+        let flushed = db.flush().await.expect("flush").expect("a table");
+        db.compact(0, &[flushed]).await.expect("compact")
+    };
+    assert!(tables.len() >= 4, "{} tables in L1", tables.len());
+
+    let db = roble::open_with(&env, &dir, options().caches(Caches::new(16, 1 << 20)))
+        .await
+        .expect("open");
+    let mut scan = db.range(..).expect("scan");
+    scan.first().await.expect("first");
+    let mut walked = 0;
+    while scan.is_valid() {
+        walked += 1;
+        scan.next().await.expect("next");
+    }
+    assert_eq!(walked, 40_000);
+
+    // The last table holds what was left over, which may be a window or less.
+    for (i, &n) in tables[..tables.len() - 1].iter().enumerate() {
+        let path = dir.join(roble_format::files::table_filename(n));
+        let first = env
+            .sim()
+            .prefetched(&path)
+            .first()
+            .map(|&(offset, _)| offset);
+        if i == 0 {
+            assert!(
+                first.is_some_and(|f| f > 256 << 10),
+                "the first table asked first for the blocks at {first:?}"
+            );
+        } else {
+            assert!(
+                first.is_some_and(|f| f <= 256 << 10),
+                "table {i} asked first for the blocks at {first:?}, not after its first window"
+            );
+        }
+    }
+
+    // Between the second table's last key and the third's first, where the
+    // level waits at the third.
+    let mut target = db.versions().version.level(1)[1]
+        .largest_user_key()
+        .expect("key")
+        .to_vec();
+    target.push(0);
+    let path = dir.join(roble_format::files::table_filename(tables[2]));
+    let asked = env.sim().prefetched(&path).len();
+    scan.seek_ge(&target).await.expect("seek_ge");
+    for _ in 0..1_000 {
+        assert!(scan.is_valid());
+        scan.next().await.expect("next");
+    }
+    assert_eq!(
+        env.sim().prefetched(&path).len(),
+        asked,
+        "a short walk from a seek asked for blocks ahead"
+    );
 }
 
 /// A step over a range deletion's span leaves alone a level waiting at a

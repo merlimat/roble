@@ -242,6 +242,10 @@ impl Disk for FileDisk {
         advise_random(&self.file);
     }
 
+    fn prefetch(&self, offset: u64, len: u64) {
+        prefetch(&self.file, offset, len);
+    }
+
     async fn sync(&self, _class: ()) -> Result<()> {
         Ok(self.file.sync_all().await?)
     }
@@ -282,6 +286,33 @@ fn advise_random(file: &File) {
 /// Elsewhere the kernel is left to read ahead as it likes.
 #[cfg(not(target_os = "linux"))]
 fn advise_random(_file: &File) {}
+
+/// Asks the kernel to start reading `len` bytes of `file` at `offset` into
+/// the page cache, and returns without waiting for them ([`Disk::prefetch`]).
+///
+/// `POSIX_FADV_WILLNEED`, which reads whatever else the file was advised,
+/// `POSIX_FADV_RANDOM` included. Its result is not looked at, for the reasons
+/// [`advise_random`]'s is not: if it failed, the read that wanted the bytes
+/// would wait for them, as it would have without the hint.
+#[cfg(target_os = "linux")]
+fn prefetch(file: &File, offset: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: as in `advise_random`. A table's offsets are far inside what an
+    // `off_t` holds.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_WILLNEED,
+        );
+    }
+}
+
+/// Elsewhere nothing is read before it is asked for.
+#[cfg(not(target_os = "linux"))]
+fn prefetch(_file: &File, _offset: u64, _len: u64) {}
 
 /// Opens a file, creating it when the open is for writing.
 ///

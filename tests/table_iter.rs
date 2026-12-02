@@ -520,6 +520,116 @@ async fn a_compaction_iterator_steps_back_and_seeks_from_inside_a_span() {
     }
 }
 
+/// The data blocks of a table, in file order, and where the last one ends.
+fn data_blocks(bytes: &[u8]) -> (Vec<roble_format::BlockHandle>, u64) {
+    let handles: Vec<_> = Table::open(bytes)
+        .expect("open")
+        .index_entries()
+        .expect("index")
+        .into_iter()
+        .map(|e| e.handle)
+        .collect();
+    let last = handles.last().expect("a data block");
+    let end = last.offset + last.span_len();
+    (handles, end)
+}
+
+/// A scan going forward through a long table asks the disk for the blocks
+/// ahead of it after each window it reads, so that the next window is on its
+/// way while it walks this one; from early on, and with nothing past the last
+/// data block, where the structures read at open sit.
+///
+/// The asks overlap rather than leave gaps: each starts where the window just
+/// read ends, and reaches at least as far as the next window will.
+#[compio::test]
+async fn a_long_forward_scan_asks_for_the_blocks_ahead_of_it() {
+    let bytes = records(40_000, 200, Codec::None);
+    let (handles, end) = data_blocks(&bytes);
+    let start = handles[0].offset;
+    let (env, table) = open_over(bytes, &Caches::default()).await;
+
+    let mut it = table.iter();
+    it.first().await.expect("first");
+    let mut walked = 0;
+    while it.is_valid() {
+        walked += 1;
+        it.next().await.expect("next");
+    }
+    assert_eq!(walked, 40_000);
+
+    let asked = env.sim().prefetched(Path::new("/t/000001.sst"));
+    assert!(
+        !asked.is_empty(),
+        "a scan through {} blocks asked for none ahead of it",
+        handles.len()
+    );
+    assert!(
+        asked[0].0 - start < 1 << 20,
+        "the first ask came {} bytes into the table",
+        asked[0].0 - start
+    );
+    let mut reached = asked[0].0;
+    for &(offset, len) in &asked {
+        assert!(
+            len > 0 && start <= offset && offset + len <= end,
+            "an ask for {len} bytes at {offset}, outside the blocks at {start}..{end}"
+        );
+        assert!(offset <= reached, "nothing asked for {reached}..{offset}");
+        reached = reached.max(offset + len);
+    }
+    assert_eq!(reached, end, "the asks stopped short of the last block");
+}
+
+/// What asks for nothing ahead: a scan that stops within its first windows,
+/// as a short one does; a compaction's walk, which reads ahead in spans of its
+/// own; a scan going backwards; and a scan over blocks already cached, which
+/// reads no window at all.
+#[compio::test]
+async fn short_compaction_backward_and_cached_walks_ask_for_nothing_ahead() {
+    let bytes = records(40_000, 200, Codec::None);
+    let want = expected(&bytes);
+    let caches: Caches<SimFs> = Caches::new(16, 64 << 20);
+    let (env, table) = open_over(bytes, &caches).await;
+    let path = Path::new("/t/000001.sst");
+
+    let mut it = table.iter();
+    it.seek_ge(&want[20_000].0).await.expect("seek_ge");
+    for _ in 0..1_000 {
+        it.next().await.expect("next");
+    }
+    assert!(it.is_valid());
+    assert_eq!(
+        env.sim().prefetched(path),
+        [],
+        "a scan of a thousand records"
+    );
+
+    let walks: [(&str, Caching, bool); 3] = [
+        ("a compaction's walk", Caching::Discard, false),
+        ("a scan going backwards", Caching::Keep, true),
+        ("a scan over cached blocks", Caching::Keep, false),
+    ];
+    for (what, caching, back) in walks {
+        let mut it = table.iter_with(caching);
+        let mut walked = 0;
+        if back {
+            it.last().await.expect("last");
+        } else {
+            it.first().await.expect("first");
+        }
+        while it.is_valid() {
+            walked += 1;
+            if back {
+                it.prev().await.expect("prev");
+            } else {
+                it.next().await.expect("next");
+            }
+        }
+        assert_eq!(walked, 40_000, "{what}");
+        assert_eq!(env.sim().prefetched(path), [], "{what}");
+    }
+}
+
 #[compio::test]
 async fn every_entry_can_be_sought_and_stepped_away_from() {
     // Exhaustive rather than sampled: for each entry, seek to it, step

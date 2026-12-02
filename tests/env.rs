@@ -398,15 +398,8 @@ fn page_size() -> usize {
 /// page cache then holds.
 #[cfg(target_os = "linux")]
 async fn resident_after_reading(path: &Path, len: usize, advise: bool) -> usize {
-    use std::os::fd::AsRawFd;
-
     let file = std::fs::File::open(path).expect("open");
-    // SAFETY: the descriptor is open for the duration of the call, which
-    // takes nothing else but integers.
-    #[allow(unsafe_code)]
-    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    assert_eq!(rc, 0, "dropping the file's pages");
-    assert_eq!(resident(&file), 0, "the file's pages before the read");
+    drop_pages(&file);
 
     let disk = roble::FileFs
         .open(path, Access::ReadOnly)
@@ -421,9 +414,65 @@ async fn resident_after_reading(path: &Path, len: usize, advise: bool) -> usize 
     resident(&file)
 }
 
+/// What a prefetch is for, seen from the page cache: a disk told its reads
+/// are random and then told which bytes will be read soon starts reading
+/// those, and only those, without a read that waits for them (DESIGN.md §8).
+///
+/// The kernel reads them after the call has returned, and the page cache
+/// counts a page only once it has been read, so the pages are looked for
+/// until they are all there, for as long as a slow disk could take.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn an_advised_disk_reads_what_it_is_told_will_be_read() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let path = tmp.path().join("000001.sst");
+    write_file(&roble::FileFs, &path, &vec![7; 1 << 20]).await;
+    let file = std::fs::File::open(&path).expect("open");
+    drop_pages(&file);
+
+    let disk = roble::FileFs
+        .open(&path, Access::ReadOnly)
+        .await
+        .expect("open");
+    disk.advise_random();
+    let (offset, len) = (256 << 10, 256 << 10);
+    disk.prefetch(offset as u64, len as u64);
+    let want: Vec<usize> = (offset / page_size()..(offset + len) / page_size()).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut held = resident_pages(&file);
+    while held.len() < want.len() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        held = resident_pages(&file);
+    }
+    disk.close().await.expect("close");
+    assert_eq!(
+        held, want,
+        "the page cache should hold the pages asked for and no others"
+    );
+}
+
+/// Drops `file`'s pages from the page cache.
+#[cfg(target_os = "linux")]
+fn drop_pages(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: the descriptor is open for the duration of the call, which
+    // takes nothing else but integers.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(rc, 0, "dropping the file's pages");
+    assert_eq!(resident(file), 0, "the file's pages before the read");
+}
+
 /// How many of `file`'s pages the page cache holds.
 #[cfg(target_os = "linux")]
 fn resident(file: &std::fs::File) -> usize {
+    resident_pages(file).len()
+}
+
+/// Which of `file`'s pages the page cache holds, by their number.
+#[cfg(target_os = "linux")]
+fn resident_pages(file: &std::fs::File) -> Vec<usize> {
     use std::os::fd::AsRawFd;
 
     let len = usize::try_from(file.metadata().expect("metadata").len()).expect("a length");
@@ -447,7 +496,12 @@ fn resident(file: &std::fs::File) -> usize {
         libc::munmap(at, len);
         assert_eq!(rc, 0, "asking which pages are resident");
     }
-    pages.iter().filter(|&&p| p & 1 == 1).count()
+    pages
+        .iter()
+        .enumerate()
+        .filter(|&(_, &p)| p & 1 == 1)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Only the simulated filesystem can crash, so this one is not in `both!`.
