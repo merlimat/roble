@@ -1644,7 +1644,7 @@ At 8 MiB that is 23% (C) and 31% (D) fewer device reads than S3-FIFO alone,
 of half the bytes, and 17% and 13% less CPU an operation. Across the table an
 operation now reads 0.91–0.98x RocksDB's bytes from the device, where it read
 1.04–2.01x. In the standard bench beyond memory (`bench/run.sh`, three
-rounds), `get` ran 1.02x S3-FIFO alone, `floor` 1.01x, `scan-short` 1.10x and
+rounds), `get` ran 1.03x S3-FIFO alone, `floor` 1.01x, `scan-short` 1.10x and
 YCSB E 1.07x, with B, C, D and F within 2% and A at 0.95–0.97x. In memory the
 phases were within 4%, but for `scan-rev` at 0.84–1.00x, and YCSB A, B and C
 within 2%, with D, E and F at 0.83–1.01x. Run alone on the same binaries, five
