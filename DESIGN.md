@@ -1645,8 +1645,11 @@ of half the bytes, and 17% and 13% less CPU an operation. Across the table an
 operation now reads 0.91–0.98x RocksDB's bytes from the device, where it read
 1.04–2.01x. In the standard bench beyond memory (`bench/run.sh`, three
 rounds), `get` ran 1.02x S3-FIFO alone, `floor` 1.01x, `scan-short` 1.10x and
-YCSB E 1.07x, with B, C, D and F within 2%; in memory, `get`, `floor`, `scan`
-and `scan-short` were within 4%.
+YCSB E 1.07x, with B, C, D and F within 2% and A at 0.95–0.97x. In memory the
+phases were within 4%, but for `scan-rev` at 0.84–1.00x, and YCSB A, B and C
+within 2%, with D, E and F at 0.83–1.01x. Run alone on the same binaries, five
+or six rounds each, A past memory and `scan-rev`, D, E and F in memory came
+out at 0.99–1.04x.
 
 What it costs:
 
