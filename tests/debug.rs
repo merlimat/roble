@@ -67,7 +67,7 @@ async fn caches_print_what_they_hold_against_their_budgets() {
         assert!(printed.contains(want), "{want:?} missing from {printed}");
     }
 
-    // The per-store view the engine hands its tables, and the clock behind it.
+    // The per-store view the engine hands its tables, and the cache behind it.
     let caches = Caches::<SimFs>::new(7, 1 << 20);
     let printed = format!("{:?}", roble::__private::block_cache(&caches, 3));
     assert!(

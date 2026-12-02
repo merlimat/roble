@@ -1510,8 +1510,8 @@ step, and grown by a field it ran the full scan at 0.89x.
 **Caches belong to the thread.** A `Caches` value is created per runtime thread
 and passed to every store opened on it through `Options`, holding:
 
-- a **block cache**, keyed by (file number, offset), with a budget and CLOCK
-  eviction, as encina's leaf cache;
+- a **block cache**, keyed by (file number, offset), with a budget in bytes
+  and S3-FIFO eviction (below);
 - a **table cache**, open readers with their index and filter blocks, bounded by
   count — **unbounded by default**, as RocksDB's `max_open_files` is, because
   a bound smaller than the store is a cliff: a store with more tables than the
@@ -1528,13 +1528,91 @@ numbers are per database, so two shards on one thread both have a table
 which is a wrong answer rather than an error. Pebble has the same problem and
 solves it the same way, with a per-database cache id.
 
-Eviction is CLOCK rather than LRU: a second-chance bit per entry and a hand
-that sweeps, which costs one bit and no reordering on a hit, where an LRU
-would write to shared state on every read. A newly inserted entry arrives with
-its bit set, so being referenced buys one reprieve from the sweep rather than
-immunity. An entry larger than the whole budget is not cached at all, since
-evicting everything to make room for one oversized thing is worse than not
-caching it.
+The table cache evicts with CLOCK rather than LRU, as encina's leaf cache does:
+a second-chance bit per entry and a hand that sweeps, which costs one bit and
+no reordering on a hit, where an LRU would write to shared state on every read.
+An entry arrives with its bit clear, so only a hit buys it a reprieve from the
+sweep, and only one. An entry larger than the whole budget is not cached at
+all, by either cache, since evicting everything to make room for one oversized
+thing is worse than not caching it.
+
+**The block cache evicts with S3-FIFO** (Yang et al., SOSP 2023). It keeps
+what CLOCK costs on a hit, which is a count in the entry and nothing moved, and
+adds what a cache in front of the page cache needs:
+
+- A block comes into a small FIFO, 5% of the budget. When it reaches the end
+  it moves on to the main queue if it was read while it waited. Otherwise it
+  leaves, and its key goes into a ghost queue that remembers as many keys as
+  main holds blocks. The ghost holds keys alone, outside the budget.
+- A block that misses while its key is in the ghost comes back straight into
+  main.
+- Main is a FIFO with reinsertion: a block read since it last reached the end
+  goes round again with one hit fewer, counting up to three, and one not read
+  leaves.
+- A scan's read-ahead holds every block of its window, held or not. A block
+  held already stays where it is, with its hits.
+
+**The page cache is why.** A miss here is a read the kernel answers from its
+own cache when it can, so a block both hold is memory spent twice. A lookup
+past memory brings in mostly blocks that are read once, and a CLOCK keeps each
+of those for about as long as the kernel keeps its pages. Held twice, they
+push out the blocks that are read again. In the small queue a block read once
+leaves after a twentieth of the budget, while its pages are still in the page
+cache, and main keeps the blocks read again.
+
+A short probation alone is not enough, and the ghost is for that. A segmented
+CLOCK whose probation held 5% of the budget read as little as RocksDB past
+memory, until the lookups moved: a block read again only after it had left
+probation never got back in, so the old hot blocks stayed. After a `get` phase
+over another distribution, YCSB C needed 1.22x the device reads of the same mix
+after one over its own, and D 1.42x, against RocksDB's 1.02x. With the ghost,
+such a block gets in on its second miss.
+
+**Measured past memory** (six million records, one core, a 512 MiB cgroup,
+three rounds, each figure the median of the rounds' ratios), against RocksDB
+with the same block cache: device reads over the whole YCSB phase, and
+operations a second, CLOCK then S3-FIFO.
+
+| block cache | YCSB | device reads | rate |
+|---|---|---|---|
+| 8 MiB | C | 1.28 → 1.27 | 0.95 → 0.96 |
+| | D | 1.51 → 1.52 | 0.89 → 0.90 |
+| 128 MiB | C | 1.30 → **1.06** | 0.88 → **1.04** |
+| | D | 1.39 → **1.11** | 0.90 → **1.05** |
+| 256 MiB | C | 1.15 → **1.02** | 0.91 → **1.02** |
+| | D | 1.14 → **0.99** | 0.93 → **1.05** |
+| | E | 0.96 → 0.95 | 0.97 → 0.97 |
+| | F | 1.05 → 1.01 | 1.01 → 1.03 |
+| 352 MiB | C | 1.06 → **0.99** | 0.98 → **1.04** |
+| | D | 1.04 → **0.94** | 1.03 → **1.10** |
+
+In the standard bench beyond memory (`bench/run.sh`, three rounds), `get` ran
+1.17x main's rate, `floor` 1.21x, and YCSB C and D 1.10x and 1.13x.
+
+Most of the gain is the block cache missing less: at 256 MiB, 7% fewer reads
+reached the kernel in C and 14% fewer in D, and the page cache answered a few
+more of the rest. Past memory, an operation also cost up to 13% less CPU; in
+memory the CPU is level (0.99x in C and D, where CLOCK against itself
+measured 1.01x and 0.99x). After a `get` phase over another distribution,
+S3-FIFO needed 1.08x (C) and 0.98x (D) the device reads of the same mix after
+one over its own, against RocksDB's 1.11x and 0.97x. At 8 MiB the page cache
+does nearly all the caching, the two policies are level, and most of the gap
+is the kernel's read-ahead (below). The small queue's share is half the
+paper's 10%: in a diagnostic build that could set either, with the advice
+below taken, 5% went to the device 1 to 3.5% less often at 128 to 352 MiB,
+and the two were level at 8 MiB.
+
+**Not taken: telling the kernel the reads are random.** RocksDB advises
+`POSIX_FADV_RANDOM` on every table it opens, and roble does not, so the kernel
+may read ahead past a block a lookup misses. With an 8 MiB block cache that is
+most of the gap above: a lookup reads 1.8x RocksDB's bytes from the device in
+C and 2.0x in D, and the page cache answers fewer of its misses. In a
+diagnostic build the advice brought 8 MiB to 1.00–1.01x RocksDB's device reads
+in C and 1.03–1.09x in D, and cut S3-FIFO's at 256 MiB a further 2–3% in C and
+D and 13% in E. But a compaction reads its inputs one block per read,
+outside the read-ahead a scan does for itself (§6), and leaves the read-ahead
+to the kernel, which the advice turns off. RocksDB pairs it with read-ahead of
+its own for compactions. Taking the advice waits for that.
 
 A node runs hundreds of shards, so a per-store budget — encina's model — would
 either waste memory on cold shards or starve hot ones. Dividing one node budget

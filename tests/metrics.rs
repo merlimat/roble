@@ -1041,10 +1041,10 @@ async fn a_compaction_still_takes_what_the_cache_already_has() {
 #[compio::test]
 async fn a_small_cache_reports_what_it_evicted() {
     let cache_tag = KeyValue::new("case", "evictions");
-    // Room for a handful of the fixture's 128-byte blocks, so a walk over
-    // the whole database has to push some of them out again.
-    let caches: Caches<SimFs> = Caches::new(DEFAULT_OPEN_TABLES, 1024)
-        .meter_provider(&METRICS.0, std::slice::from_ref(&cache_tag));
+    // Room for one table and a handful of the fixture's 128-byte blocks, so a
+    // walk over the whole database has to push some of each out again.
+    let caches: Caches<SimFs> =
+        Caches::new(1, 1024).meter_provider(&METRICS.0, std::slice::from_ref(&cache_tag));
 
     let (options, _) = metered("eviction-store");
     let (env, dir) = load("db-reads").await;
@@ -1063,6 +1063,10 @@ async fn a_small_cache_reports_what_it_evicted() {
     assert!(
         evicted.get("block").copied().unwrap_or(0) > 0,
         "a 4 KiB block cache walked over a whole database evicts: {evicted:?}"
+    );
+    assert!(
+        evicted.get("table").copied().unwrap_or(0) > 0,
+        "and so does a table cache with room for one: {evicted:?}"
     );
 }
 
