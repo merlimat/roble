@@ -745,6 +745,21 @@ enum Dir {
     Reverse,
 }
 
+/// Where [`Scan::turn`] got to without waiting.
+enum Turn {
+    /// On the next key, or on none.
+    Done,
+    /// The top of the heap is a level waiting at a table, or there is no
+    /// top: [`Scan::top`] finds out which.
+    Top,
+    /// [`Scan::take_newest_visible`] stopped for a read, taking the key in
+    /// the buffers here, with the version chosen so far.
+    Take(Wait, Current, Option<(u64, Kind)>),
+    /// The key in the buffers here was hidden by a range deletion, whose
+    /// span is to be skipped ([`Scan::skip_covered`]).
+    Skip(Current),
+}
+
 /// The read a turn of the merge stopped at ([`Scan::take_newest_visible`]),
 /// and the source it is for, which is always a level: a memtable is never
 /// a read away.
@@ -862,7 +877,7 @@ pub struct Scan<F: Fs = crate::FileFs> {
     /// that source mutably, and the copy is what `key()` then hands out — so
     /// it cannot borrow and it cannot be skipped. What it can do is reuse the
     /// `Vec` the previous key was in, which is free the moment this scan
-    /// steps off it (`advance`).
+    /// steps off it ([`Scan::turn`]).
     spare: Vec<Current>,
     /// Kept for their range tombstones, which are not in any source.
     ///
@@ -1264,7 +1279,7 @@ impl<F: Fs> Scan<F> {
         key::search_key_into(from, &mut self.target);
         let sought = self.sought_ge().await;
         self.settled(sought)?;
-        let advanced = self.advance().await;
+        let advanced = self.find(Dir::Forward).await;
         self.settled(advanced)
     }
 
@@ -1278,7 +1293,7 @@ impl<F: Fs> Scan<F> {
         key::search_key_into(bound, &mut self.target);
         let sought = self.sought_lt().await;
         self.settled(sought)?;
-        let retreated = self.retreat().await;
+        let retreated = self.find(Dir::Reverse).await;
         self.settled(retreated)
     }
 
@@ -1300,7 +1315,7 @@ impl<F: Fs> Scan<F> {
             None => self.sought_last().await,
         };
         self.settled(sought)?;
-        let retreated = self.retreat().await;
+        let retreated = self.find(Dir::Reverse).await;
         self.settled(retreated)
     }
 
@@ -1323,8 +1338,14 @@ impl<F: Fs> Scan<F> {
             let sought = self.sought_ge().await;
             self.settled(sought)?;
         }
-        // Going forward, `advance` has already left them past the current key.
-        let advanced = self.advance().await;
+        // Going forward, the last turn has already left them past the current
+        // key. A turn that waits for nothing, as nearly every one does, makes
+        // no future: this call's own is the step's only one.
+        let advanced = match self.turn(Dir::Forward) {
+            Ok(Turn::Done) => Ok(()),
+            Ok(turn) => self.finish(turn, Dir::Forward).await,
+            Err(e) => Err(e),
+        };
         self.settled(advanced)
     }
 
@@ -1343,7 +1364,11 @@ impl<F: Fs> Scan<F> {
             let sought = self.sought_lt().await;
             self.settled(sought)?;
         }
-        let retreated = self.retreat().await;
+        let retreated = match self.turn(Dir::Reverse) {
+            Ok(Turn::Done) => Ok(()),
+            Ok(turn) => self.finish(turn, Dir::Reverse).await,
+            Err(e) => Err(e),
+        };
         self.settled(retreated)
     }
 
@@ -1380,113 +1405,116 @@ impl<F: Fs> Scan<F> {
         self.heap.top().filter(|&i| !self.iters[i].is_deferred())
     }
 
-    /// Moves to the next visible key, skipping deletions.
-    async fn advance(&mut self) -> Result<()> {
+    /// Moves to the next visible key the way `dir` goes, skipping deletions.
+    async fn find(&mut self, dir: Dir) -> Result<()> {
+        let turn = self.turn(dir)?;
+        self.finish(turn, dir).await
+    }
+
+    /// Moves to the next visible key the way `dir` goes, skipping deletions,
+    /// as far as that goes without waiting: a turn of the merge a key at a
+    /// time, until one lands on a live value or past the end of the range,
+    /// which is [`Turn::Done`], or stops for something to wait for, which
+    /// [`Scan::finish`] does.
+    ///
+    /// Not `async`, for the reason [`Scan::take_newest_visible`] is not:
+    /// the step `next` and `prev` take nearly every time makes no future
+    /// but theirs.
+    fn turn(&mut self, dir: Dir) -> Result<Turn> {
         loop {
-            let w = match self.top_now() {
-                Some(w) => Some(w),
-                None => self.top().await?,
-            };
-            let Some(w) = w else {
-                self.current = None;
-                return Ok(());
+            let Some(w) = self.top_now() else {
+                return Ok(Turn::Top);
             };
             // Into the buffer the last key vacated, which is owned locally
-            // for the rest of this turn of the loop and so conflicts with no
-            // borrow of `self`.
+            // for the rest of this turn and so conflicts with no borrow of
+            // `self`.
             let mut next = self.spare.pop().unwrap_or_default();
             next.user.clear();
             next.user
                 .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
             let mut chosen = None;
-            if let Some(wait) = self.take_newest_visible(
-                &next.user,
-                true,
-                Dir::Forward,
-                &mut next.value,
-                &mut chosen,
-            )? {
-                self.take_waiting(wait, &next.user, Dir::Forward, &mut next.value, &mut chosen)
-                    .await?;
-            }
-
-            if let Some(upper) = self.upper.get()
-                && next.user.as_slice() >= upper
+            if let Some(wait) =
+                self.take_newest_visible(&next.user, true, dir, &mut next.value, &mut chosen)?
             {
-                self.spare.push(next);
-                self.current = None;
-                return Ok(());
+                return Ok(Turn::Take(wait, next, chosen));
             }
-            if let Some((seq, kind)) = chosen
-                && self.visible(&next.user, seq, kind)?
-            {
-                if let Some(old) = self.current.replace(next) {
-                    self.spare.push(old);
-                }
-                self.stepped_onto();
-                return Ok(());
+            if let Some(turn) = self.taken(next, chosen, dir)? {
+                return Ok(turn);
             }
-            // A deletion, so round again — and the buffers go back rather
-            // than being dropped. Past the whole of it, when it was a range.
-            if chosen.is_some() && self.covering.set {
-                self.skip_covered(Dir::Forward, &next.user).await?;
-            }
-            self.spare.push(next);
         }
     }
 
-    /// Moves to the previous visible key, skipping deletions.
-    async fn retreat(&mut self) -> Result<()> {
-        loop {
-            let w = match self.top_now() {
-                Some(w) => Some(w),
-                None => self.top().await?,
-            };
-            let Some(w) = w else {
-                self.current = None;
-                return Ok(());
-            };
-            // Into the buffer the last key vacated, which is owned locally
-            // for the rest of this turn of the loop and so conflicts with no
-            // borrow of `self`.
-            let mut next = self.spare.pop().unwrap_or_default();
-            next.user.clear();
-            next.user
-                .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
-            let mut chosen = None;
-            if let Some(wait) = self.take_newest_visible(
-                &next.user,
-                true,
-                Dir::Reverse,
-                &mut next.value,
-                &mut chosen,
-            )? {
-                self.take_waiting(wait, &next.user, Dir::Reverse, &mut next.value, &mut chosen)
-                    .await?;
-            }
-
-            if let Some(lower) = self.lower.get()
-                && next.user.as_slice() < lower
-            {
-                self.spare.push(next);
-                self.current = None;
-                return Ok(());
-            }
-            if let Some((seq, kind)) = chosen
-                && self.visible(&next.user, seq, kind)?
-            {
-                if let Some(old) = self.current.replace(next) {
-                    self.spare.push(old);
-                }
-                self.stepped_onto();
-                return Ok(());
-            }
-            // A deletion, so round again — and the buffers go back rather
-            // than being dropped. Past the whole of it, when it was a range.
-            if chosen.is_some() && self.covering.set {
-                self.skip_covered(Dir::Reverse, &next.user).await?;
-            }
+    /// Decides the key a turn took, `next`, whose newest version the scan
+    /// sees is `chosen`: the scan stops on it when it is a live value, and
+    /// on no key when it is past the end of the range. A deletion is gone
+    /// round, and `None` says so — past the whole of what it hides first,
+    /// when it was a range ([`Turn::Skip`]).
+    fn taken(
+        &mut self,
+        next: Current,
+        chosen: Option<(u64, Kind)>,
+        dir: Dir,
+    ) -> Result<Option<Turn>> {
+        let past = match dir {
+            Dir::Forward => self
+                .upper
+                .get()
+                .is_some_and(|upper| next.user.as_slice() >= upper),
+            Dir::Reverse => self
+                .lower
+                .get()
+                .is_some_and(|lower| next.user.as_slice() < lower),
+        };
+        if past {
             self.spare.push(next);
+            self.current = None;
+            return Ok(Some(Turn::Done));
+        }
+        if let Some((seq, kind)) = chosen
+            && self.visible(&next.user, seq, kind)?
+        {
+            if let Some(old) = self.current.replace(next) {
+                self.spare.push(old);
+            }
+            self.stepped_onto();
+            return Ok(Some(Turn::Done));
+        }
+        // A deletion, so round again — and the buffers go back rather than
+        // being dropped. Past the whole of it, when it was a range.
+        if chosen.is_some() && self.covering.set {
+            return Ok(Some(Turn::Skip(next)));
+        }
+        self.spare.push(next);
+        Ok(None)
+    }
+
+    /// Finishes what [`Scan::turn`] stopped short of, `turn`: waits for
+    /// what it names, and turns again until the scan is on a key, or on
+    /// none.
+    async fn finish(&mut self, mut turn: Turn, dir: Dir) -> Result<()> {
+        loop {
+            match turn {
+                Turn::Done => return Ok(()),
+                Turn::Top => {
+                    if self.top().await?.is_none() {
+                        self.current = None;
+                        return Ok(());
+                    }
+                }
+                Turn::Take(wait, mut next, mut chosen) => {
+                    self.take_waiting(wait, &next.user, dir, &mut next.value, &mut chosen)
+                        .await?;
+                    if let Some(decided) = self.taken(next, chosen, dir)? {
+                        turn = decided;
+                        continue;
+                    }
+                }
+                Turn::Skip(next) => {
+                    self.skip_covered(dir, &next.user).await?;
+                    self.spare.push(next);
+                }
+            }
+            turn = self.turn(dir)?;
         }
     }
 
@@ -1577,7 +1605,7 @@ impl<F: Fs> Scan<F> {
     /// walk all the sources and step each one past `user`, so a step paid a
     /// trailer decode and a user-key comparison per source whether or not
     /// that source was anywhere near the key — a second O(sources) beside
-    /// [`Scan::advance`]'s. It does not need one: every version of `user` is
+    /// [`Scan::turn`]'s. It does not need one: every version of `user` is
     /// at the top of the heap before anything else is, because the heap is
     /// ordered by internal key and `user`'s versions sort ahead of every key
     /// the merge has left (forward) or behind them (backward). So "pop while
