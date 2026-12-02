@@ -1602,17 +1602,79 @@ paper's 10%: in a diagnostic build that could set either, with the advice
 below taken, 5% went to the device 1 to 3.5% less often at 128 to 352 MiB,
 and the two were level at 8 MiB.
 
-**Not taken: telling the kernel the reads are random.** RocksDB advises
-`POSIX_FADV_RANDOM` on every table it opens, and roble does not, so the kernel
-may read ahead past a block a lookup misses. With an 8 MiB block cache that is
-most of the gap above: a lookup reads 1.8x RocksDB's bytes from the device in
-C and 2.0x in D, and the page cache answers fewer of its misses. In a
-diagnostic build the advice brought 8 MiB to 1.00–1.01x RocksDB's device reads
-in C and 1.03–1.09x in D, and cut S3-FIFO's at 256 MiB a further 2–3% in C and
-D and 13% in E. But a compaction reads its inputs one block per read,
-outside the read-ahead a scan does for itself (§6), and leaves the read-ahead
-to the kernel, which the advice turns off. RocksDB pairs it with read-ahead of
-its own for compactions. Taking the advice waits for that.
+**Taken: telling the kernel the reads are random.** Every table is advised
+`POSIX_FADV_RANDOM` as it is opened, before its first read
+(`Disk::advise_random`, a hint that does nothing off Linux). RocksDB advises
+the same on every table it opens, and Pebble opens its tables with
+`vfs.RandomReadsOption`. Unadvised, the kernel could read ahead past a block a
+lookup missed, and with an 8 MiB block cache that was most of the gap above: a
+lookup read 1.8x RocksDB's bytes from the device in C and 2.0x in D, and the
+pages it brought in for nothing took the place of pages later lookups would
+have found. The store's other files, which it reads start to end, are not
+advised.
+
+**A compaction reads ahead for itself**, since the advice turns off the
+read-ahead it relied on. A forward step that lands on a block it does not hold
+reads that block and the ones after it in one call, while they sit together
+and fit `COMPACTION_READAHEAD` — 2 MiB, RocksDB's default
+`compaction_readahead_size` — and keeps the bytes on the iterator, out of the
+block cache, until it has stepped through them (`OpenTable::block_once`). The
+first block, a seek and a step back read one block: `merge` positions every
+input before it reads on in any, and spans read there would all be held at
+once. A span goes with its last block, so a merge holds one for each input it
+is part way through: one per L0 sublevel it takes and one for the level below,
+which is five (10 MiB) at L0's compaction threshold and up to thirteen at its
+stop-writes line.
+
+**Measured** as above, against RocksDB with the same block cache, S3-FIFO alone
+(measured again beside it) and then with the advice and the spans:
+
+| block cache | YCSB | device reads | rate |
+|---|---|---|---|
+| 8 MiB | C | 1.30 → **1.00** | 0.96 → **1.04** |
+| | D | 1.49 → **1.02** | 0.95 → **1.02** |
+| 128 MiB | C | 1.05 → **0.94** | 1.04 → 1.08 |
+| | D | 1.12 → **0.98** | 1.06 → 1.05 |
+| 256 MiB | C | 1.01 → 0.99 | 1.03 → 1.04 |
+| | D | 1.00 → 0.97 | 1.06 → 1.08 |
+| 352 MiB | C | 0.99 → 0.97 | 1.00 → 1.02 |
+| | D | 0.95 → 0.94 | 1.07 → 1.08 |
+
+At 8 MiB that is 23% (C) and 31% (D) fewer device reads than S3-FIFO alone,
+of half the bytes, and 17% and 13% less CPU an operation. Across the table an
+operation now reads 0.91–0.98x RocksDB's bytes from the device, where it read
+1.04–2.01x. In the standard bench beyond memory (`bench/run.sh`, three
+rounds), `get` ran 1.02x S3-FIFO alone, `floor` 1.01x, `scan-short` 1.10x and
+YCSB E 1.07x, with B, C, D and F within 2%; in memory, `get`, `floor`, `scan`
+and `scan-short` were within 4%.
+
+What it costs:
+
+- Settle, the compactions after the load, takes 6–11% longer: a span is a
+  read the compaction waits on, where the kernel's read-ahead ran beside it.
+  Load and settle together cost about 2% more CPU (1.5%, 3.5% and 2.7% in the
+  three rounds) and read 7% fewer bytes from the device; settle made about as
+  many device reads as before.
+- The span's size: in five rounds of load and settle, 1 MiB made 14% more
+  device reads than S3-FIFO alone and took 9% longer, 2 MiB 3% more and 6%
+  longer, and 4 MiB as many and 2.5% longer, at the same CPU and bytes. 2 MiB
+  is RocksDB's default, and the rule fixed before measuring was to take it if
+  CPU, device reads and memory each stayed within S3-FIFO's spread, which they
+  did.
+- A long forward scan past memory runs on its own windows alone, at most
+  256 KiB and each one waited on, where the kernel's read-ahead had been
+  reading far ahead of them. The standard bench's beyond-memory `scan` ran
+  0.65x S3-FIFO alone's rate (0.63–0.67 in the three rounds), level with
+  RocksDB's. `scan-rev`, which the kernel does not read ahead for, made as
+  many device reads as before; it ran 0.99, 0.95 and 0.88x in the three
+  rounds, and level in two rounds of the scans alone. Pebble keeps that
+  read-ahead: a scan asks the kernel for its growing window with
+  `readahead(2)` before reading it, and once the window stops growing reopens
+  the table with sequential advice. roble does neither.
+
+The VM these ran on has a disk whose `read_ahead_kb` is 8192, so its kernel
+read ahead as much as 8 MiB. How far either way moves on a disk with the usual
+128 KiB was not measured.
 
 A node runs hundreds of shards, so a per-store budget — encina's model — would
 either waste memory on cold shards or starve hot ones. Dividing one node budget
@@ -2154,7 +2216,10 @@ pub trait Fs: Clone {
 `Disk` keeps encina's design, with two changes: a read is a byte range rather
 than whole pages, since there is no page size, and it keeps the request classes,
 so a compaction's reads can be told apart from a lookup's — an LSM has more use
-for that than encina does.
+for that than encina does. It also takes one hint, `advise_random`, which a
+store gives each table as it opens it: `FileDisk` passes it to the kernel as
+`POSIX_FADV_RANDOM` on Linux, and a disk with no use for it need not implement
+it (§8).
 
 Two details settled while writing it. A read that cannot be filled whole fails
 with `UnexpectedEof` rather than coming back short: a partly filled buffer
