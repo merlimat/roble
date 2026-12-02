@@ -300,10 +300,12 @@ impl<D: Disk> Level<D> {
         }
     }
 
-    async fn value_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    /// The value of the entry it is on, whose key the caller has decoded as
+    /// `key`.
+    async fn value_into(&self, key: InternalKey<'_>, out: &mut Vec<u8>) -> Result<()> {
         debug_assert!(self.deferred.is_none(), "a deferred level has no value");
         let iter = self.iter.as_ref().expect("a level is on a table");
-        iter.value_into(out).await
+        iter.value_of_into(key, out).await
     }
 
     /// Opens the `i`th table of its stretch and puts the level on it, unless
@@ -591,6 +593,11 @@ impl<D: Disk> Source<D> {
         }
     }
 
+    /// Whether it is a level waiting at a table it has not opened.
+    fn is_deferred(&self) -> bool {
+        matches!(self, Source::Level(level) if level.is_deferred())
+    }
+
     fn key(&self) -> &[u8] {
         match self {
             Source::Level(level) => level.key(),
@@ -620,10 +627,11 @@ impl<D: Disk> Source<D> {
     /// What a step reads, where it used to read the whole entry: `entry`
     /// builds a `Vec` for the key as well, and a merge step has the key
     /// already — it compared it to find this source. That was two
-    /// allocations a step, of which one was thrown away unread.
-    async fn value_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    /// allocations a step, of which one was thrown away unread. And it has
+    /// the key decoded, as `key`, which a table's value is read for.
+    async fn value_into(&self, key: InternalKey<'_>, out: &mut Vec<u8>) -> Result<()> {
         match self {
-            Source::Level(level) => level.value_into(out).await,
+            Source::Level(level) => level.value_into(key, out).await,
             Source::Mem(m) => {
                 let table = m.table.borrow();
                 let value = m.cursor.value(&table);
@@ -1347,7 +1355,7 @@ impl<F: Fs> Scan<F> {
             let mut next = self.spare.pop().unwrap_or_default();
             next.user.clear();
             next.user
-                .extend_from_slice(InternalKey::decode(self.iters[w].key())?.user_key);
+                .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
             let chosen = self
                 .take_newest_visible(&next.user, Dir::Forward, &mut next.value)
                 .await?;
@@ -1390,7 +1398,7 @@ impl<F: Fs> Scan<F> {
             let mut next = self.spare.pop().unwrap_or_default();
             next.user.clear();
             next.user
-                .extend_from_slice(InternalKey::decode(self.iters[w].key())?.user_key);
+                .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
             let chosen = self
                 .take_newest_visible(&next.user, Dir::Reverse, &mut next.value)
                 .await?;
@@ -1537,27 +1545,23 @@ impl<F: Fs> Scan<F> {
     ) -> Result<Option<(u64, Kind)>> {
         let mut chosen: Option<(u64, Kind)> = None;
         while let Some(i) = self.heap.top() {
-            // The trailer, read out of the borrowed key rather than out of a
-            // copy of it. Copying was how this ended the borrow before the
-            // `value_into().await` below, which needs the source mutably —
-            // and it cost one allocation per source per step. Scoping the
-            // borrow to the three scalars this actually needs costs none.
-            let (seq_num, kind, matches) = {
-                let k = InternalKey::decode(self.iters[i].key())?;
-                (k.seq_num, k.kind, k.user_key == user)
-            };
-            if !matches {
+            // The key, decoded once, out of the borrowed bytes rather than a
+            // copy of them: the user key to compare, the trailer, and for a
+            // version whose value is taken, what reading that value needs
+            // decoded too. The borrow ends before anything below needs the
+            // source mutably.
+            let k = InternalKey::decode(self.iters[i].key())?;
+            if k.user_key != user {
                 break;
             }
+            let (seq_num, kind) = (k.seq_num, k.kind);
             // A level waiting at a table it has not opened stands in with
             // that table's bound, which can be at `user` without the table
             // holding it. Opened, it says what it does hold, and the heap is
             // looked at again. One whose bound is past `user` is left
             // waiting: the test above has already told it apart, which is how
             // a level never needed is never opened.
-            if let Source::Level(level) = &mut self.iters[i]
-                && level.is_deferred()
-            {
+            if self.iters[i].is_deferred() {
                 // Except a bound that is the exclusive sentinel at `user`,
                 // which only a table's largest is, and so only going
                 // backward: that table ends before `user` and holds nothing
@@ -1569,11 +1573,12 @@ impl<F: Fs> Scan<F> {
                 // a compaction inside one, leaves the level just so. The
                 // version of `user` taken so far is decided first; the next
                 // turn's `top` opens the table.
-                let k = InternalKey::decode(level.key())?;
-                if k.seq_num == key::SEQ_NUM_MAX && k.kind == Kind::RangeDelete {
+                if seq_num == key::SEQ_NUM_MAX && kind == Kind::RangeDelete {
                     break;
                 }
-                level.realize().await?;
+                if let Source::Level(level) = &mut self.iters[i] {
+                    level.realize().await?;
+                }
                 self.heap.stepped(&self.iters)?;
                 continue;
             }
@@ -1585,7 +1590,7 @@ impl<F: Fs> Scan<F> {
                 // version with a higher sequence number simply overwrites:
                 // `value_into` clears before it writes, so what is left at
                 // the end is the newest visible version's and nothing else's.
-                self.iters[i].value_into(value).await?;
+                self.iters[i].value_into(k, value).await?;
                 chosen = Some((seq_num, kind));
             }
             match dir {

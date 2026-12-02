@@ -897,6 +897,34 @@ impl<D: Disk> TableIter<D> {
         self.table.value_into(&block, &self.cursor, out).await
     }
 
+    /// The same, for a caller that has decoded the key the cursor is on
+    /// already, as `key`: a scan's merge, which compared it to choose this
+    /// table.
+    ///
+    /// Read straight out of the block's bytes ([`DataCursor::value_in`]),
+    /// where [`TableIter::value_into`] makes the block over them a second
+    /// time a record, once to step and once to read, and decodes the key a
+    /// second time too.
+    pub(crate) async fn value_of_into(
+        &self,
+        key: roble_format::InternalKey<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let bytes = self.bytes.as_ref().expect("positioned");
+        let value = self.cursor.value_in(bytes.bytes(), key)?;
+        check_kind(key)?;
+        out.clear();
+        match value {
+            Value::InPlace(b) => {
+                out.reserve(b.len());
+                out.extend_from_slice(b);
+            }
+            Value::ValueHandle(h) => self.table.resolve_into(h, out).await?,
+            other => return Err(unreadable(&other)),
+        }
+        Ok(())
+    }
+
     /// Loads block `at`, leaving the cursor unpositioned within it.
     async fn load(&mut self, at: usize) -> Result<()> {
         // Which way this load crosses, if it is a crossing at all. A seek
@@ -959,7 +987,7 @@ impl<D: Disk> TableIter<D> {
     #[allow(clippy::should_implement_trait)]
     pub async fn next(&mut self) -> Result<()> {
         if self.cursor.is_valid() {
-            let bytes = self.bytes.clone().expect("positioned");
+            let bytes = self.bytes.as_ref().expect("positioned");
             self.cursor.next(&bytes.block()?)?;
             if self.cursor.is_valid() {
                 return Ok(());
@@ -983,7 +1011,7 @@ impl<D: Disk> TableIter<D> {
     /// one.
     pub async fn prev(&mut self) -> Result<()> {
         if self.cursor.is_valid() {
-            let bytes = self.bytes.clone().expect("positioned");
+            let bytes = self.bytes.as_ref().expect("positioned");
             self.cursor.prev(&bytes.block()?)?;
             if self.cursor.is_valid() {
                 return Ok(());
