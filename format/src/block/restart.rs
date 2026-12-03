@@ -364,8 +364,8 @@ pub struct Cursor {
     key: Vec<u8>,
     value: Range<usize>,
     valid: bool,
-    /// The entries from the current one's restart point up to it, while the
-    /// cursor got there by scanning back.
+    /// The entries from the current one's restart point up to the one
+    /// before it, while the cursor got there by scanning back.
     ///
     /// Boxed, and only once the cursor first scans back: every level of a
     /// merge holds two cursors, and one that only ever goes forward has no
@@ -392,16 +392,25 @@ pub struct Cursor {
 /// same thing (`cached`, `cachedBuf`), and RocksDB's `DataBlockIter` its
 /// `prev_entries_`.
 ///
-/// A stack, with the cursor's entry on top: the rescan pushes each entry it
-/// passes, which leaves the one it stops on there, and a step back pops it to
-/// reveal the one before.
+/// A stack of the entries before the cursor's, the one just before it on
+/// top: a step back pops that one and puts the cursor on it. The entry the
+/// cursor is on is not kept. Pebble's `Prev` does not cache the entry its
+/// rescan returns either.
 ///
-/// It answers a step back only while its top is the entry the cursor is on.
-/// A step forward leaves it alone: it stays in the same block, so the next
-/// step back finds the top somewhere other than the cursor and rescans, and a
-/// forward scan pays nothing for any of this. Moving to another block is
-/// different, because an offset there can equal the top's and be another
-/// entry, so `first` and a seek empty it and `last` fills it afresh.
+/// **The rescan writes each key once.** It decodes straight into this: an
+/// entry's key is the shared prefix of the kept key before it, already in
+/// `keys`, followed by the entry's fresh bytes. The entry it stops on is
+/// kept the same way, then popped onto the cursor. Before, it assembled
+/// every entry's key in the cursor's own buffer and then copied the whole
+/// key in here, in a call per entry.
+///
+/// It answers a step back only while its top ends where the cursor's entry
+/// starts. A step forward leaves it alone: it stays in the same block, so the
+/// next step back finds the top somewhere other than just behind the cursor
+/// and rescans, and a forward scan pays nothing for any of this. Moving to
+/// another block is different, because an offset there can equal the one
+/// the top ends at and start another entry, so `first` and a seek empty it
+/// and `last` fills it afresh.
 #[derive(Clone, Debug, Default)]
 struct Behind {
     entries: Vec<Kept>,
@@ -425,14 +434,35 @@ impl Behind {
         self.keys.clear();
     }
 
-    fn push(&mut self, pos: usize, end: usize, value: &Range<usize>, key: &[u8]) {
+    /// Decodes the entry at `pos` and keeps it on top, and returns where its
+    /// key starts in `keys` and where the entry ends.
+    ///
+    /// Its key is assembled from the kept key below it, or stands alone when
+    /// nothing is kept yet, as at the restart point a rescan starts from.
+    /// Refuses an entry that shares more bytes than that key has, which with
+    /// nothing kept is any at all: what the two refusals in
+    /// [`Cursor::place`] refuse.
+    #[inline]
+    fn keep_at(&mut self, entries: &[u8], pos: usize) -> Result<(usize, usize)> {
+        let raw = decode_entry(entries, pos)?;
+        let below = self.entries.last().map_or(0, |e| e.key_at);
+        let at = self.keys.len();
+        if raw.shared > at - below {
+            return Error::corrupt(format!(
+                "entry at {pos} shares {} bytes with the {} bytes of key before it",
+                raw.shared,
+                at - below
+            ));
+        }
+        self.keys.extend_from_within(below..below + raw.shared);
+        self.keys.extend_from_slice(&entries[raw.fresh]);
         self.entries.push(Kept {
             pos,
-            end,
-            value: value.clone(),
-            key_at: self.keys.len(),
+            end: raw.end,
+            value: raw.value,
+            key_at: at,
         });
-        self.keys.extend_from_slice(key);
+        Ok((at, raw.end))
     }
 }
 
@@ -554,27 +584,36 @@ impl Cursor {
     }
 
     /// Decodes forward from the restart entry at `from` until an entry ends
-    /// at or past `until`, keeping each one behind, and stays on the last.
+    /// at or past `until`, and stays on that one, keeping each before it.
     fn scan_back(&mut self, parts: &Parts<'_>, from: usize, until: usize) -> Result<()> {
         #[cfg(test)]
         {
             self.rescans += 1;
         }
-        self.behind.get_or_insert_default().clear();
-        self.place(parts, from, false)?;
-        self.keep();
-        while self.end < until {
-            let pos = self.end;
-            self.place(parts, pos, true)?;
-            self.keep();
+        let behind = self.behind.get_or_insert_default();
+        behind.clear();
+        let (_, mut end) = behind.keep_at(parts.entries, from)?;
+        while end < until {
+            (_, end) = behind.keep_at(parts.entries, end)?;
         }
+        self.take_top();
         Ok(())
     }
 
-    /// Keeps the entry the cursor is on, on top of those behind it.
-    fn keep(&mut self) {
-        let behind = self.behind.get_or_insert_default();
-        behind.push(self.pos, self.end, &self.value, &self.key);
+    /// Puts the cursor on the kept entry on top, which it stops keeping.
+    ///
+    /// # Panics
+    /// If nothing is kept.
+    fn take_top(&mut self) {
+        let behind = self.behind.as_deref_mut().expect("kept entries");
+        let to = behind.entries.pop().expect("a kept entry");
+        self.key.clear();
+        self.key.extend_from_slice(&behind.keys[to.key_at..]);
+        behind.keys.truncate(to.key_at);
+        self.pos = to.pos;
+        self.end = to.end;
+        self.value = to.value;
+        self.valid = true;
     }
 
     /// Steps to the next entry, becoming invalid at the end of the block.
@@ -609,17 +648,15 @@ impl Cursor {
         let Some(behind) = self.behind.as_deref_mut() else {
             return false;
         };
-        if behind.entries.len() < 2 || behind.entries.last().is_none_or(|top| top.pos != self.pos) {
+        let Some(to) = behind.entries.pop_if(|top| top.end == self.pos) else {
             return false;
-        }
-        let gone = behind.entries.pop().expect("two or more kept");
-        behind.keys.truncate(gone.key_at);
-        let to = behind.entries.last().expect("one or more kept");
+        };
         self.key.clear();
         self.key.extend_from_slice(&behind.keys[to.key_at..]);
+        behind.keys.truncate(to.key_at);
         self.pos = to.pos;
         self.end = to.end;
-        self.value = to.value.clone();
+        self.value = to.value;
         true
     }
 
@@ -664,7 +701,7 @@ impl Cursor {
         // Untested, with a reason (§12). Overshooting means a restart
         // offset that does not fall on an entry boundary, and the scan from
         // it decodes whatever is at that offset as an entry — which the
-        // checks in `place` and `decode_entry` refuse first, for any bytes
+        // checks in `keep_at` and `decode_entry` refuse first, for any bytes
         // that could be built to reach here. It stays as the one that would
         // catch a misalignment those two happened to accept, since the
         // alternative is a cursor quietly on the wrong entry.
@@ -794,27 +831,23 @@ impl Cursor {
         {
             self.rescans += 1;
         }
-        self.behind.get_or_insert_default().clear();
-        self.place(&parts, parts.restart_offset(lo)?, false)?;
-        self.keep();
-        while self.end < parts.entries.len() {
-            let pos = self.end;
-            self.place(&parts, pos, true)?;
-            if !key::compare(&self.key, target)?.is_lt() {
-                // One past the answer, which is the entry kept on top.
-                let behind = self.behind.as_ref().expect("kept above");
-                let to = behind.entries.last().expect("one or more kept");
-                self.key.clear();
-                self.key.extend_from_slice(&behind.keys[to.key_at..]);
-                self.pos = to.pos;
-                self.end = to.end;
-                self.value = to.value.clone();
-                return Ok(());
+        let behind = self.behind.get_or_insert_default();
+        behind.clear();
+        let (_, mut end) = behind.keep_at(parts.entries, parts.restart_offset(lo)?)?;
+        while end < parts.entries.len() {
+            let at;
+            (at, end) = behind.keep_at(parts.entries, end)?;
+            if !key::compare(&behind.keys[at..], target)?.is_lt() {
+                // One past the answer, which is the entry kept under it.
+                behind.entries.pop();
+                behind.keys.truncate(at);
+                break;
             }
-            self.keep();
         }
-        // Every entry from the restart on is before the target: the answer
-        // is the block's last, kept as `last` keeps it.
+        // The answer is on top: the entry before the first at or past the
+        // target, or the block's last when every entry from the restart on
+        // is before it, kept as `last` keeps it.
+        self.take_top();
         Ok(())
     }
 }
@@ -1246,7 +1279,7 @@ mod tests {
         }
     }
 
-    /// How many entries the cursor keeps behind it.
+    /// How many entries the cursor keeps behind it, its own not among them.
     fn kept(c: &Cursor) -> usize {
         c.behind.as_ref().map_or(0, |b| b.entries.len())
     }
@@ -1275,30 +1308,217 @@ mod tests {
         let block = Block::new(&bytes).expect("block");
         let mut c = Cursor::new();
 
-        // `last` scans the final interval, 16 to 19, and keeps it, so the
-        // three steps back to its restart entry rescan nothing.
+        // `last` scans the final interval, 16 to 19, and keeps the three
+        // before the entry it stops on, so the three steps back to its
+        // restart entry rescan nothing.
         c.last(&block).expect("last");
         assert_eq!(c.key(), &keys[19][..]);
-        assert_eq!((c.rescans, kept(&c)), (1, 4));
+        assert_eq!((c.rescans, kept(&c)), (1, 3));
         for i in (16..19).rev() {
             c.prev(&block).expect("prev");
             assert_eq!(c.key(), &keys[i][..]);
-            assert_eq!((c.rescans, kept(&c)), (1, i - 15), "at {i}");
+            assert_eq!((c.rescans, kept(&c)), (1, i - 16), "at {i}");
         }
         // Nothing is kept behind a restart entry, so the next step back
         // rescans the interval before: 12 to 15.
         c.prev(&block).expect("prev");
         assert_eq!(c.key(), &keys[15][..]);
-        assert_eq!((c.rescans, kept(&c)), (2, 4));
+        assert_eq!((c.rescans, kept(&c)), (2, 3));
 
-        // A step forward costs nothing and leaves them, no longer on top of
-        // the cursor, so the step back after it rescans.
+        // A step forward costs nothing and leaves them, no longer just
+        // behind the cursor, so the step back after it rescans.
         c.next(&block).expect("next");
         assert_eq!(c.key(), &keys[16][..]);
         assert_eq!(c.rescans, 2);
         c.prev(&block).expect("prev");
         assert_eq!(c.key(), &keys[15][..]);
-        assert_eq!((c.rescans, kept(&c)), (3, 4));
+        assert_eq!((c.rescans, kept(&c)), (3, 3));
+    }
+
+    /// Keys shaped like the benchmark's, `/shard-0000/bucket-NN/key-N…`,
+    /// which share most of their bytes with the key before them, and by how
+    /// much changes from entry to entry. Every fifth user key also has an
+    /// older version, which shares the whole user key and, when sharing is
+    /// not capped there, part of the trailer. Each has a value of its own.
+    fn long_shared(n: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut keys = Vec::new();
+        for i in 0..n {
+            let user = format!("/shard-0000/bucket-{:02}/key-{i:010}", i % 64);
+            keys.push(crate::key::encode(user.as_bytes(), 9, Kind::Set));
+            if i % 5 == 0 {
+                keys.push(crate::key::encode(user.as_bytes(), 5, Kind::Set));
+            }
+        }
+        keys.sort_by(|a, b| crate::key::compare(a, b).expect("internal keys"));
+        let values = (0..keys.len())
+            .map(|i| format!("v{i}").into_bytes())
+            .collect();
+        (keys, values)
+    }
+
+    /// A block of `keys` and `values` at `interval`, its shared prefixes
+    /// capped at the user key (Pebblev3 on) when `capped`, and uncapped as
+    /// RocksDB writes them otherwise.
+    fn block_of(keys: &[Vec<u8>], values: &[Vec<u8>], interval: usize, capped: bool) -> Vec<u8> {
+        let mut b = BlockBuilder::new(interval);
+        let mut prev: &[u8] = &[];
+        for (k, v) in keys.iter().zip(values) {
+            let max_shared = if capped {
+                crate::block::max_shared_len(TableFormat::Pebblev4, prev, k)
+            } else {
+                usize::MAX
+            };
+            b.add(k, v, max_shared, None, false);
+            prev = k;
+        }
+        b.finish().to_vec()
+    }
+
+    #[test]
+    fn a_reverse_walk_rescans_each_interval_once_however_long_it_is() {
+        // From an interval of one entry, where nothing is ever kept, through
+        // the writer's 16, to a single restart for the whole block, where
+        // the step back from the last entry keeps every entry before it. A
+        // walk back from the last entry meets every entry, key and value,
+        // and rescans each interval once, when it first steps back into it.
+        let (keys, values) = long_shared(150);
+        assert_eq!(keys.len(), 180);
+        for interval in [1usize, 2, 16, 64, usize::MAX] {
+            for capped in [false, true] {
+                let bytes = block_of(&keys, &values, interval, capped);
+                let block = Block::new(&bytes).expect("block");
+                let what = format!("interval {interval}, capped {capped}");
+                let mut c = Cursor::new();
+                c.last(&block).expect("last");
+                for i in (0..keys.len()).rev() {
+                    assert!(c.is_valid(), "at {i}, {what}");
+                    assert_eq!(c.key(), &keys[i][..], "at {i}, {what}");
+                    assert_eq!(c.value(&block), &values[i][..], "at {i}, {what}");
+                    // The entries kept are those before this one in its
+                    // interval, and every interval from this one's to the
+                    // last has been scanned once.
+                    let restart = i / interval * interval;
+                    let intervals = (keys.len() - 1) / interval - i / interval + 1;
+                    assert_eq!(
+                        (c.rescans, kept(&c)),
+                        (intervals, i - restart),
+                        "at {i}, {what}"
+                    );
+                    c.prev(&block).expect("prev");
+                }
+                assert!(!c.is_valid(), "off the front, {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_that_turns_inside_an_interval_lands_where_the_keys_say() {
+        // A step forward from an entry the cursor stepped back onto leaves
+        // what is kept behind it, and the step back after that has to find
+        // it no longer just behind the cursor: taken anyway, it lands two
+        // entries back, or on an entry with the key of the one it left.
+        // Walks start from `last`, from a seek either way and from a step
+        // back, at points inside an interval and on its edges, and turn
+        // back and forth, sometimes across an interval's edge.
+        let (keys, values) = long_shared(150);
+        let walk = "ppnpnnppppnppnnnpppppppppppppppppnnnnnnnnnnnnnnnnnnnppnnppp";
+        for interval in [1usize, 2, 16, 64, usize::MAX] {
+            for capped in [false, true] {
+                let bytes = block_of(&keys, &values, interval, capped);
+                let block = Block::new(&bytes).expect("block");
+                for start in [keys.len() - 1, 0, 1, 15, 16, 17, 63, 64, 100, 128] {
+                    for how in ["last", "seek_ge", "seek_lt", "prev"] {
+                        let mut c = Cursor::new();
+                        let mut at = match how {
+                            "last" => {
+                                c.last(&block).expect("last");
+                                keys.len() - 1
+                            }
+                            "seek_ge" => {
+                                c.seek_ge(&block, &keys[start]).expect("seek_ge");
+                                start
+                            }
+                            "seek_lt" if start + 1 < keys.len() => {
+                                c.seek_lt(&block, &keys[start + 1]).expect("seek_lt");
+                                start
+                            }
+                            "seek_lt" => continue,
+                            _ if start + 1 < keys.len() => {
+                                c.seek_ge(&block, &keys[start + 1]).expect("seek_ge");
+                                c.prev(&block).expect("prev");
+                                start
+                            }
+                            _ => continue,
+                        };
+                        let mut on = Some(at);
+                        for (step, m) in walk.chars().enumerate() {
+                            if m == 'p' {
+                                c.prev(&block).expect("prev");
+                                on = on.and_then(|i| i.checked_sub(1));
+                            } else {
+                                c.next(&block).expect("next");
+                                on = on.and_then(|i| (i + 1 < keys.len()).then_some(i + 1));
+                            }
+                            let what = format!(
+                                "{how} to {at}, step {step} ({m}), interval {interval}, \
+                                 capped {capped}"
+                            );
+                            match on {
+                                Some(i) => {
+                                    assert!(c.is_valid(), "{what}");
+                                    assert_eq!(c.key(), &keys[i][..], "{what}");
+                                    assert_eq!(c.value(&block), &values[i][..], "{what}");
+                                }
+                                None => {
+                                    // Off an end, the walk is over: start it
+                                    // again from the last entry.
+                                    assert!(!c.is_valid(), "{what}");
+                                    c.last(&block).expect("last");
+                                    at = keys.len() - 1;
+                                    on = Some(at);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rescan_refuses_an_entry_sharing_more_than_the_key_before_it() {
+        // What `place` refuses on the way forward, the rescan refuses on the
+        // way back, where it assembles the keys it keeps itself: a restart
+        // entry that claims a shared prefix, and an entry that claims more of
+        // the key before it than that key has.
+        let data = raw(&entry(3, 1, 0, b"a"), &[0]);
+        let block = Block::new(&data).expect("a block");
+        let err = Cursor::new()
+            .last(&block)
+            .expect_err("sharing with nothing");
+        assert!(
+            format!("{err}")
+                .contains("entry at 0 shares 3 bytes with the 0 bytes of key before it"),
+            "got {err:?}"
+        );
+
+        // A restart before the bad entry and one after it, so that `last`
+        // starts past it and the step back is what meets it.
+        let mut entries = entry(0, 1, 0, b"a");
+        entries.extend_from_slice(&entry(5, 1, 0, b"b"));
+        let third = entries.len() as u32;
+        entries.extend_from_slice(&entry(0, 1, 0, b"c"));
+        let data = raw(&entries, &[0, third]);
+        let block = Block::new(&data).expect("a block");
+        let mut c = Cursor::new();
+        c.last(&block).expect("last, from the second restart");
+        assert_eq!(c.key(), b"c");
+        let err = c.prev(&block).expect_err("sharing too much");
+        assert!(
+            format!("{err}")
+                .contains("entry at 4 shares 5 bytes with the 1 bytes of key before it"),
+            "got {err:?}"
+        );
     }
 
     #[test]
