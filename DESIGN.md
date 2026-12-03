@@ -1781,16 +1781,23 @@ three times the asks' device reads, 242 KiB each against 670–710. The VM's
 disk is served from its host's page cache, which makes a device read cheap
 there; what the extra reads cost on a real disk was not measured.
 
-Reading the block alone first gives some of that back at 128 KiB. In three
-rounds against main after the scan-step rework (edbd4f2), the scan ran 1.14x
-main's rate there, where with the window first it ran 1.25x: 0.91x the window
-first's. With so little read-ahead there are few 4 KiB pages to save (the
-first 32 KiB of a table against 256 KiB), while the kernel takes three more
-steps to reach its 256 KiB, each a device read the scan waits on; its reads
-came 197 KiB at a time, against 242. So the block first is the faster of the
-two with the VM's `read_ahead_kb` (1.13x) and the slower with the usual
-default (0.91x), and is past main's rate with both, where the window first
-falls below it with the VM's.
+Reading the block alone first gives some of that back at 128 KiB. In five
+rounds against main after the scan-step rework (edbd4f2), the scan ran 1.22x
+main's rate there (1.18 to 1.25x in the rounds, main against itself 1.00 to
+1.02x), where with the window first it ran 1.27x: 0.96x the window first's.
+Three earlier rounds, without a second copy of main and on an older kernel,
+had given 1.14x and 0.91x. With so little read-ahead there are few 4 KiB
+pages to save (the first 32 KiB of a table against 256 KiB), while the kernel
+takes three more steps to reach its 256 KiB, each a device read the scan waits
+on: the scan was on the CPU 89% of its time against 95%, and its reads came
+197 KiB at a time, against 241. So the block first is the faster of the two
+with the VM's `read_ahead_kb` (1.13x) and the slower with the usual default
+(0.96x), and is past main's rate with both, where the window first falls below
+it with the VM's. A first read of 64 KiB, between the two, ran 1.04x the block
+alone's rate at 128 KiB but 0.94x with the VM's `read_ahead_kb` (five rounds
+each), 0.98x main's there: the first 256 KiB of each table came in 4 KiB
+pages, 6.5% of the pages, and the rest in folios a quarter the size of the
+block alone's at the same offsets.
 
 A node runs hundreds of shards, so a per-store budget — encina's model — would
 either waste memory on cold shards or starve hot ones. Dividing one node budget
