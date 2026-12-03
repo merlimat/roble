@@ -1733,7 +1733,10 @@ How these were measured:
 - **Runs.** Each figure is a median over five rounds, with the arms rotated
   each round. The first change's figures come from three rounds of their own.
 - **Ratios.** Each ratio is the median of the per-round ones.
-- **A/A.** Two builds of 259ebe7 came out within 1.003 and 1.002 of each other.
+- **A/A.** Two builds of 259ebe7 came out at a median of 1.003 forward and
+  1.002 reverse of each other, with single rounds from 0.91 to 1.21. Runs 1.15
+  to 1.2x slow turn up mid-cell on this VM. None crossed the 1.4x that would
+  have excluded it.
 
 **The second row is the cost the laptop's table below puts at 0.6 ns.**
 - **Before.** At 259ebe7 a forward record went through eleven `async fn`s, and
@@ -1767,7 +1770,8 @@ How these were measured:
 - **Pebble's cache.** Pebble was given 128 MiB more block cache, for the
   memtables it charges to it.
 - **Rounds.** Five rounds in memory, three past it. In every cell, two builds
-  of 259ebe7 came out within 0.97–1.03 of each other.
+  of 259ebe7 came out at medians of 0.97 to 1.03 of each other, with single
+  rounds from 0.93 to 1.17.
 
 | | `scan`: 259ebe7 → now | Pebble | `scan-rev`: 259ebe7 → now | Pebble |
 | --- | --- | --- | --- | --- |
