@@ -404,9 +404,7 @@ pub struct Cursor {
 /// **The rescan writes each key once.** It decodes straight into this: an
 /// entry's key is the shared prefix of the kept key before it, already in
 /// `keys`, followed by the entry's fresh bytes. The entry it stops on is
-/// kept the same way, then popped onto the cursor. Before, it assembled
-/// every entry's key in the cursor's own buffer and then copied the whole
-/// key in here, in a call per entry.
+/// kept the same way, then popped onto the cursor.
 ///
 /// It answers a step back only while its top ends where the cursor's entry
 /// starts. A step forward leaves it alone: it stays in the same block, so the
