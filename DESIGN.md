@@ -1837,12 +1837,17 @@ once.
 - **Runs.** Five rounds in each cell, with the arms rotated each round. Each
   ratio is the median of the per-round ones. The change ran below both builds
   in 5, 4 and 4 rounds.
+- **Before.** The tables above describe the tree before this change, measured
+  in their own rounds. Its row here is that tree again, built twice and
+  measured in the same rounds as the change.
 - **A/A.** The two builds came out at medians of 1.000, 1.006 and 1.016 of
   each other, with single rounds from 0.84 to 1.13.
 - **The rule.** It was fixed before the first cell was read: 0.97 or below
   against each build, in at least four rounds of five, in two cells of three.
 - **Nothing else moved.**
-  - Forward scans came out at 1.005 to 1.040 of the builds.
+  - Forward scans came out at 1.005 to 1.040 of the builds, above both in 3,
+    3 and 2 rounds of five. At 140 batches they came out 0.3% to 1.3% above
+    those of the first half alone (below), in every round.
   - At 25 batches, `get` came out at 0.975 and 0.970, and `floor` at 1.017
     and 1.014.
   - None of these reached 1.03 against both builds, the rule's mark for a
