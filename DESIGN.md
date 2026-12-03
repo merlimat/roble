@@ -1803,10 +1803,13 @@ How these were measured:
   - the turn is half of a step: `retreat`, `take_newest_visible` and
     `visible`. The step onto a kept entry is now inlined into
     `take_newest_visible`, which grew from 14% to 21% of a step;
-  - copies are 16%, up from 8% before the change below, and why was not
-    measured. The rescan copies each key's shared prefix from the key before
-    it, and each step copies a key back onto the cursor, where Pebble's
-    iterator points into its cache;
+  - copies are 16%, up from 8% before the change below. The rescan copies
+    each key's shared prefix from the key before it, and each step copies a
+    key back onto the cursor, where Pebble's iterator points into its cache;
+  - in memcpy, 43% of the samples now fall on its first load from the source,
+    where before its store led. That points at the copy of a shared prefix
+    waiting on the stores that wrote the key before it a moment earlier. It
+    was not measured further;
   - the block cursor's backward step and its rescan are 12%, down from 35%.
 - **Lending** the key and value instead of copying them was not tried.
   - memcpy bounds what it could save, at about 7% of a step.
