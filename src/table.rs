@@ -1240,10 +1240,17 @@ impl<D: Disk> TableIter<D> {
     }
 
     /// The same for [`TableIter::prev`].
+    ///
+    /// A step back onto an entry the cursor kept reads nothing of the block,
+    /// so it is taken before the block is made, which is then made only for
+    /// a step that rescans.
     #[inline]
     pub(crate) fn prev_in_block(&mut self) -> Result<bool> {
         if !self.cursor.is_valid() {
             return Ok(false);
+        }
+        if self.cursor.prev_kept() {
+            return Ok(true);
         }
         let bytes = self.bytes.as_ref().expect("positioned");
         self.cursor.prev(&bytes.block()?)?;
