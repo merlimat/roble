@@ -65,16 +65,19 @@ struct Raw {
 }
 
 /// Decodes the entry header at `pos`, without assembling its key.
-#[inline]
+///
+/// Never inlined, so that a step forward and a seek call it rather than carry
+/// the whole decode: only the rescan inlines it, through
+/// [`decode_entry_inlined`]. Left `#[inline]`, this wrapper was inlined,
+/// decode and all, into each of its callers.
+#[inline(never)]
 fn decode_entry(entries: &[u8], pos: usize) -> Result<Raw> {
     decode_entry_inlined(entries, pos)
 }
 
 /// [`decode_entry`], always inlined, for the loop that rescans an interval
 /// ([`Behind::keep_at`]). Called there, the decode was a call per entry,
-/// and half of the samples in it were its prologue and epilogue. Everything
-/// else calls `decode_entry`, which inlines this into itself, so no other
-/// caller's code changes.
+/// and half of the samples in it were its prologue and epilogue.
 #[inline(always)]
 fn decode_entry_inlined(entries: &[u8], pos: usize) -> Result<Raw> {
     let src = &entries[pos..];
