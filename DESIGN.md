@@ -1859,11 +1859,106 @@ with the pad (`bench/`).
 
 ### Where a warm scan step goes
 
-A scan step whose block is already in the block cache costs about 28 ns on an
-M-series laptop, and taking work out of it has repeatedly measured nothing.
-The reason is that the work is not what it is spending. Measured in situ —
-each variant against a control that walks the same entries in one
-non-resumable loop, so that run-to-run drift divides out — a step is roughly:
+**On Linux, a scan step is CPU-bound, and what it costs is the work done in
+it.**
+- **Setup.** The benchmark VM is aarch64 Linux, with the bench pinned to one
+  core.
+- **Before.** A forward step over a store in the block cache cost 74 ns of CPU,
+  and a reverse one 84. CPU over wall was 92%, which is the VM's ceiling.
+- **After.** Three changes to the loop took those to 33.5 and 48.1. Pebble's
+  own steps over the same store cost 34.5 and 51.8.
+
+| 25 batches, 256 MiB of blocks | `scan`, CPU a record | `scan-rev` | to 259ebe7, same rounds |
+| --- | --- | --- | --- |
+| 259ebe7 | 74.3 ns | 83.9 ns | |
+| each entry decoded once, its value read out of the block's bytes, the step's helpers inlined across the crate boundary | 54 ns | 67 ns | 0.72, 0.79 |
+| a turn of the merge that makes no future unless a source has to read | 36.5 ns | 48.5 ns | 0.49, 0.58 |
+| a key told from the last by its trailer | 33.5 ns | 48.1 ns | 0.45, 0.58 |
+
+How these were measured:
+- **Runs.** Each figure is a median over five rounds, with the arms rotated
+  each round. The first change's figures come from three rounds of their own.
+- **Ratios.** Each ratio is the median of the per-round ones.
+- **A/A.** Two builds of 259ebe7 came out at a median of 1.003 forward and
+  1.002 reverse of each other, with single rounds from 0.91 to 1.21. Runs 1.15
+  to 1.2x slow turn up mid-cell on this VM. None crossed the 1.4x that would
+  have excluded it.
+
+**The second row is the cost the laptop's table below puts at 0.6 ns.**
+- **Before.** At 259ebe7 a forward record went through eleven `async fn`s, and
+  none of them suspends when the block is cached:
+  - `Scan::next`, `advance`, `top` and `take_newest_visible`;
+  - `value_into` on the source, the level, the table iterator and the open
+    table;
+  - `next` on the source, the level and the table iterator.
+- **What that cost.** Each of those futures was still built, polled and
+  dropped, keeping in it the locals that live across an `.await`. Their drop
+  glue alone was 4% of a step.
+- **Now.** The turn is a plain function. It stops where a source has to read: a
+  table to open, the next block, or a value in a value block. It hands that one
+  read to an `async` one, `Scan::take_waiting`.
+- **The gain.** That took about 17 ns off a forward step and 19 off a reverse
+  one.
+- **Going further did not pay.** Making `Scan::next` build no future unless it
+  waits measured 0.970 forward and 1.002 reverse against this. That is inside
+  the spread of two builds of one tree, so it was not kept.
+
+**The third row is Pebble's `nextUserKey`.**
+- Going forward, the versions of one user key arrive with strictly falling
+  trailers.
+- So a top whose trailer has not fallen is on another key, and is not compared.
+- That makes the heap's order of a key's versions load-bearing, as
+  `Scan::take_newest_visible` says.
+
+**Larger stores, against Pebble in the same rounds.**
+- **Arms.** CPU a record for roble at 259ebe7 and now, and for Go Pebble, with
+  read-triggered compactions off.
+- **Pebble's cache.** Pebble was given 128 MiB more block cache, for the
+  memtables it charges to it.
+- **Rounds.** Five rounds in memory, three past it. In every cell, two builds
+  of 259ebe7 came out at medians of 0.97 to 1.03 of each other, with single
+  rounds from 0.93 to 1.17.
+
+| | `scan`: 259ebe7 → now | Pebble | `scan-rev`: 259ebe7 → now | Pebble |
+| --- | --- | --- | --- | --- |
+| 140 batches (~200 MiB), 256 MiB of blocks | 78.7 → 40.1 ns (0.49) | 34.3 ns | 88.1 → 50.9 ns (0.58) | 49.3 ns |
+| 140 batches, 8 MiB of blocks | 90.5 → 49.2 ns (0.55) | 65.3 ns | 97.7 → 59.1 ns (0.60) | 77.2 ns |
+| 600 batches (845 MiB), 512 MiB cgroup, 8 MiB of blocks | 102 → 57.6 ns (0.56) | 69.1 ns | 119 → 83.6 ns (0.69) | 207 ns |
+
+**Past memory, what matters is the rate.**
+- **Forward,** roble now leads: 15.1 M records a second against Pebble's 11.6,
+  up from 8.8. Before this change Pebble led by 1.29x.
+- **Backward,** roble went from 5.7 to 7.3, against Pebble's 1.5. Pebble reads
+  backward with no read-ahead.
+
+**With 8 MiB of blocks, roble spends 0.76 of Pebble's CPU a record.**
+- A miss costs roble less: it reads a 256 KiB window, where Pebble reads each
+  16 KiB block with its own `pread`.
+- In cache, Pebble still leads a forward scan by 1.17x at 140 batches, down
+  from 2.38x.
+- At 25 batches, roble's forward step costs 0.97 of Pebble's.
+
+**What is left.**
+- **Forward,** at 140 batches:
+  - the turn and its async shell are 44% of a step;
+  - the heap's comparisons are 18%: `Heap::less`, `Heap::down`, and the level's
+    key accessor;
+  - the range-deletion check is 9%;
+  - copies are 7%.
+- **Reverse:** a third of a step is the block cursor's backward step,
+  `Cursor::prev`, and the rescan from a restart point under it. Pebble's block
+  iterator avoids that by caching the entries of the restart interval it walks
+  back through.
+- **Lending** the key and value instead of copying them was not tried.
+  - memcpy bounds what it could save, at about 7% of a step.
+  - Part of that 7% is the cursor assembling the key, which lending would keep.
+
+**What the laptop measured.** On an M-series laptop, a step whose block is
+already in the block cache cost about 28 ns, and taking work out of it
+repeatedly measured nothing.
+- **Method.** Each variant was measured in situ, against a control that walks
+  the same entries in one non-resumable loop.
+- **Breakdown.** A step there was roughly:
 
 | | of a ~28 ns step |
 | --- | --- |
@@ -1872,57 +1967,35 @@ non-resumable loop, so that run-to-run drift divides out — a step is roughly:
 | walking `self` → `Rc` → `Vec` → the data to rebuild the block | ~0.4 ns, at the noise floor |
 | the cursor's state living in memory rather than in registers | the remaining ~11 ns |
 
-The last row is what an iterator **is**. The control keeps the position, the
-assembled prefix-compressed key and the value's range in registers because it
-never returns; an iterator has to leave them where the next call will find
-them, and so reads and writes them through memory on every step. Pebble's
-`rowblk.Iter` is a heap object for the same reason and pays the same. There is
-no indirection left to remove: holding the parsed block beside its bytes —
-which needs `unsafe`, since the block borrows them — was built and measured at
-the noise floor, while growing `TableIter` from 112 to 152 bytes.
-
-**And the step is latency-bound, not throughput-bound.** This is the part that
-generalises. Dropping the `Rc` clone measured **1.037 on a 30 MB store, ahead
-in 12 of 12 paired runs**, and on an 847 MB store **1.007 forward and 0.978
-reverse**. The same change, the same code: a win where the store fits in the
-CPU's cache and nothing where it does not, because past that point a step
-waits on memory and the instructions removed from it were already hiding under
-the wait. Worse, a struct grown to hold the saving then costs more than the
-saving is worth, which is where the reverse regression comes from — reverse
-touches far more memory per record, so it is the first to feel it.
-
-That is the explanation for a row of null results, each one paired and
-alternated, each one reverted:
+- **Paired and alternated runs, each one reverted:**
 
 | | forward scan | note |
 | --- | --- | --- |
 | lending the value instead of copying it | 1.01 | §6 |
-| not copying the key in the merge | 1.0032 over 20 runs | cost `floor` 2.3%; see `OpenTable::value_into` |
+| not copying the key in the merge | 1.0032 over 20 runs | cost `floor` 2.3% |
 | caching the parsed block's shape | 0.947 | grows `TableIter` by 24 bytes |
 | rewriting the merge as one stream | 0.921 | |
 | dropping the `Rc` clone | 1.007 at 847 MB, 1.037 at 30 MB | 0.978 reverse at 847 MB |
 | holding the block beside its bytes (`unsafe`) | noise | grows `TableIter` by 40 bytes |
 
-The three changes that did pay were all asymptotic rather than constant: a
-source per level instead of per table (a seek and a compare per table), a
-read-ahead window (a syscall per block), and deciding once which tables can
-hold a tombstone (a sweep per table per key). **So scan work belongs at the
-memory the step waits on — read-ahead, block layout, direct I/O (§10) — and
-not at the contents of the loop.** A profile is not precise enough to steer
-the latter anyway: at ~90 ns a step spread over a dozen items of 3-15 ns,
-`sample`'s per-frame attribution cannot separate them.
+- **Its conclusion.** Dropping the `Rc` clone paid on a store that fitted in
+  the CPU's cache and not on one that did not. From that the laptop concluded
+  that the step was latency-bound. Scan work then belonged at the memory the
+  step waits on (read-ahead, block layout, direct I/O, §10), not at the
+  contents of the loop.
+- **The VM says otherwise.** On the VM, where roble is measured, that
+  conclusion does not hold: the contents of the loop were half of a step. Why
+  the laptop did not show it was not measured.
 
 **What all of this is measured on, which is not yet Oxia.** A quiesced store,
 scanned end to end, with point lookups drawn uniformly, in one process on one
-laptop. Every one of those differs from the workload §1 describes. A skewed
-distribution keeps a hot working set in the CPU's cache — which is the 30 MB
-regime above, where the loop's contents *did* measure, and not the 847 MB one
-where they did not. Nothing here mixes reads with writes, scans a short range
-rather than a whole table, or runs while a compaction does, and Oxia does all
-three. So this section is a conclusion about the benchmark before it is one
-about roble, and the standing task is to make the benchmark worth concluding
-from: skewed and latest-key distributions, short range scans, read-modify-
-write, and a background compaction under the read phases.
+machine. Every one of those differs from the workload §1 describes. Nothing
+here mixes reads with writes, scans a short range rather than a whole table, or
+runs while a compaction does, and Oxia does all three. So this section is a
+conclusion about the benchmark before it is one about roble, and the standing
+task is to make the benchmark worth concluding from: skewed and latest-key
+distributions, short range scans, read-modify-write, and a background
+compaction under the read phases.
 
 ## 9. Compaction
 
@@ -2126,8 +2199,9 @@ gaps are not core-count artifacts at all — RocksDB's rate on the mixes moves
 only 0.94x to 1.08x across the same five cores, so taking them away does not
 close them. `floor` widens, from 0.51x at six cores to **0.31x** at one,
 because pinning buys RocksDB 1.70x where it buys roble 1.03x. That asymmetry
-fits §8's conclusion: a step already missing to DRAM has no cache locality left
-to win, and RocksDB's evidently had some.
+fits the laptop's reading in §8, which the VM's scan steps did not bear out: a
+step already missing to DRAM has no cache locality left to win, and RocksDB's
+evidently had some.
 
 One run per cell, on the VM of §12's benchmark note. The deltas quoted above
 are far outside the spread those runs show, except `get-cold`, which moved

@@ -52,18 +52,20 @@
 //! Without it a `floor` landing above a deleted tenth of a store stepped
 //! back through every key of that tenth, reading every block of it.
 //!
-//! Two rewrites of this loop were built, measured and thrown away: lending a
-//! value rather than copying it into the caller's buffer (1.01), and
-//! replacing the two passes over the sources with a single merged stream
-//! (0.921). Both remove real work, and the step is not waiting on work — §8
-//! has the measurement and what follows from it.
+//! Two rewrites of this loop were built on a laptop, measured and thrown
+//! away: lending a value rather than copying it into the caller's buffer
+//! (1.01), and replacing the two passes over the sources with a single
+//! merged stream (0.921). The [`Heap`] below is neither. It removes the
+//! O(sources) term from a step rather than shaving instructions off it,
+//! which the stream rewrite kept, and folds the second pass into the heap
+//! that replaced the first.
 //!
-//! The [`Heap`] below is not a third of those, and the distinction is §8's
-//! own: the three changes that did pay were asymptotic rather than constant,
-//! and this one removes the O(sources) term from a step instead of shaving
-//! instructions off it. The thrown-away stream rewrite restructured the two
-//! passes while keeping that term; this removes it, and folds the second pass
-//! into the heap that replaced the first.
+//! On Linux the contents of the loop did measure. Three changes took a warm
+//! forward step from 74 ns of CPU to 34, and a reverse one from 84 to 48:
+//! decoding each entry once and reading its value out of the block's bytes,
+//! a turn of the merge that makes no future unless a source has to read
+//! ([`Scan::take_newest_visible`]), and telling a key from the last by its
+//! trailer. §8 has the measurements.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -300,10 +302,19 @@ impl<D: Disk> Level<D> {
         }
     }
 
-    async fn value_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    /// The value of the entry it is on, whose key the caller has decoded as
+    /// `key`, and whether that was all of it: not when the value is in a
+    /// value block, which takes a read ([`Level::value_into`]).
+    fn value_now(&self, key: InternalKey<'_>, out: &mut Vec<u8>) -> Result<bool> {
         debug_assert!(self.deferred.is_none(), "a deferred level has no value");
         let iter = self.iter.as_ref().expect("a level is on a table");
-        iter.value_into(out).await
+        Ok(iter.value_in_block(key, out)?.is_none())
+    }
+
+    /// The same, reading a value block for a value that is in one.
+    async fn value_into(&self, key: InternalKey<'_>, out: &mut Vec<u8>) -> Result<()> {
+        let iter = self.iter.as_ref().expect("a level is on a table");
+        iter.value_of_into(key, out).await
     }
 
     /// Opens the `i`th table of its stretch and puts the level on it, unless
@@ -526,19 +537,31 @@ impl<D: Disk> Level<D> {
         Ok(())
     }
 
-    /// Steps forward, onto the next table at the end of this one.
-    async fn next(&mut self) -> Result<()> {
+    /// Steps the way `dir` goes within the block it is on, and says whether
+    /// that found an entry. When it did not, the level is on none, and
+    /// [`Level::cross`] finishes the step.
+    fn step(&mut self, dir: Dir) -> Result<bool> {
         debug_assert!(self.deferred.is_none(), "a deferred level is not stepped");
-        self.iter().next().await?;
-        self.onward();
-        Ok(())
+        let iter = self.iter();
+        match dir {
+            Dir::Forward => iter.next_in_block(),
+            Dir::Reverse => iter.prev_in_block(),
+        }
     }
 
-    /// Steps backward, onto the previous table at the start of this one.
-    async fn prev(&mut self) -> Result<()> {
-        debug_assert!(self.deferred.is_none(), "a deferred level is not stepped");
-        self.iter().prev().await?;
-        self.back();
+    /// Finishes a step [`Level::step`] could not: into the next block the
+    /// way `dir` goes, or past the end of the table onto the next one.
+    async fn cross(&mut self, dir: Dir) -> Result<()> {
+        match dir {
+            Dir::Forward => {
+                self.iter().next().await?;
+                self.onward();
+            }
+            Dir::Reverse => {
+                self.iter().prev().await?;
+                self.back();
+            }
+        }
         Ok(())
     }
 
@@ -605,6 +628,11 @@ impl<D: Disk> Source<D> {
         }
     }
 
+    /// Whether it is a level waiting at a table it has not opened.
+    fn is_deferred(&self) -> bool {
+        matches!(self, Source::Level(level) if level.is_deferred())
+    }
+
     fn key(&self) -> &[u8] {
         match self {
             Source::Level(level) => level.key(),
@@ -629,22 +657,25 @@ impl<D: Disk> Source<D> {
         }
     }
 
-    /// The value the source is on, into a buffer the caller keeps.
+    /// The value the source is on, into a buffer the caller keeps, and
+    /// whether that was all of it: a level's can be in a value block, which
+    /// takes a read ([`Level::value_into`]).
     ///
     /// What a step reads, where it used to read the whole entry: `entry`
     /// builds a `Vec` for the key as well, and a merge step has the key
     /// already — it compared it to find this source. That was two
-    /// allocations a step, of which one was thrown away unread.
-    async fn value_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    /// allocations a step, of which one was thrown away unread. And it has
+    /// the key decoded, as `key`, which a table's value is read for.
+    fn value_now(&self, key: InternalKey<'_>, out: &mut Vec<u8>) -> Result<bool> {
         match self {
-            Source::Level(level) => level.value_into(out).await,
+            Source::Level(level) => level.value_now(key, out),
             Source::Mem(m) => {
                 let table = m.table.borrow();
                 let value = m.cursor.value(&table);
                 out.clear();
                 out.reserve(value.len());
                 out.extend_from_slice(value);
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -682,24 +713,19 @@ impl<D: Disk> Source<D> {
         }
     }
 
-    async fn next(&mut self) -> Result<()> {
+    /// Steps the way `dir` goes, as far as it can without waiting, and says
+    /// whether that was the whole step: a level that steps off the end of a
+    /// block has the next one to read ([`Level::cross`]).
+    fn step(&mut self, dir: Dir) -> Result<bool> {
         match self {
-            Source::Level(level) => level.next().await,
+            Source::Level(level) => level.step(dir),
             Source::Mem(m) => {
-                m.cursor.next(&m.table.borrow());
+                match dir {
+                    Dir::Forward => m.cursor.next(&m.table.borrow()),
+                    Dir::Reverse => m.cursor.prev(&m.table.borrow()),
+                }
                 m.capture();
-                Ok(())
-            }
-        }
-    }
-
-    async fn prev(&mut self) -> Result<()> {
-        match self {
-            Source::Level(level) => level.prev().await,
-            Source::Mem(m) => {
-                m.cursor.prev(&m.table.borrow());
-                m.capture();
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -733,6 +759,22 @@ impl<F: Fs> Drop for Scan<F> {
 enum Dir {
     Forward,
     Reverse,
+}
+
+/// The read a turn of the merge stopped at ([`Scan::take_newest_visible`]),
+/// and the source it is for, which is always a level: a memtable is never
+/// a read away.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// A level waiting at a table, whose bound is at the key being taken:
+    /// the table is to be opened to say what it holds there
+    /// ([`Level::realize`]).
+    Open(usize),
+    /// The version to take has its value in a value block.
+    Value(usize),
+    /// A level stepped off the end of its block, and the next block is to
+    /// be read, or the next table waited at ([`Level::cross`]).
+    Cross(usize),
 }
 
 /// Where the scan is.
@@ -1348,10 +1390,20 @@ impl<F: Fs> Scan<F> {
         Ok(None)
     }
 
+    /// [`Scan::top`] without the wait, when the source on top is on an
+    /// entry: what a step finds there all but once a table.
+    fn top_now(&self) -> Option<usize> {
+        self.heap.top().filter(|&i| !self.iters[i].is_deferred())
+    }
+
     /// Moves to the next visible key, skipping deletions.
     async fn advance(&mut self) -> Result<()> {
         loop {
-            let Some(w) = self.top().await? else {
+            let w = match self.top_now() {
+                Some(w) => Some(w),
+                None => self.top().await?,
+            };
+            let Some(w) = w else {
                 self.current = None;
                 return Ok(());
             };
@@ -1361,10 +1413,18 @@ impl<F: Fs> Scan<F> {
             let mut next = self.spare.pop().unwrap_or_default();
             next.user.clear();
             next.user
-                .extend_from_slice(InternalKey::decode(self.iters[w].key())?.user_key);
-            let chosen = self
-                .take_newest_visible(&next.user, Dir::Forward, &mut next.value)
-                .await?;
+                .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
+            let mut chosen = None;
+            if let Some(wait) = self.take_newest_visible(
+                &next.user,
+                true,
+                Dir::Forward,
+                &mut next.value,
+                &mut chosen,
+            )? {
+                self.take_waiting(wait, &next.user, Dir::Forward, &mut next.value, &mut chosen)
+                    .await?;
+            }
 
             if let Some(upper) = self.upper.get()
                 && next.user.as_slice() >= upper
@@ -1394,7 +1454,11 @@ impl<F: Fs> Scan<F> {
     /// Moves to the previous visible key, skipping deletions.
     async fn retreat(&mut self) -> Result<()> {
         loop {
-            let Some(w) = self.top().await? else {
+            let w = match self.top_now() {
+                Some(w) => Some(w),
+                None => self.top().await?,
+            };
+            let Some(w) = w else {
                 self.current = None;
                 return Ok(());
             };
@@ -1404,10 +1468,18 @@ impl<F: Fs> Scan<F> {
             let mut next = self.spare.pop().unwrap_or_default();
             next.user.clear();
             next.user
-                .extend_from_slice(InternalKey::decode(self.iters[w].key())?.user_key);
-            let chosen = self
-                .take_newest_visible(&next.user, Dir::Reverse, &mut next.value)
-                .await?;
+                .extend_from_slice(key::split_encoded(self.iters[w].key())?.0);
+            let mut chosen = None;
+            if let Some(wait) = self.take_newest_visible(
+                &next.user,
+                true,
+                Dir::Reverse,
+                &mut next.value,
+                &mut chosen,
+            )? {
+                self.take_waiting(wait, &next.user, Dir::Reverse, &mut next.value, &mut chosen)
+                    .await?;
+            }
 
             if let Some(lower) = self.lower.get()
                 && next.user.as_slice() < lower
@@ -1530,48 +1602,82 @@ impl<F: Fs> Scan<F> {
     /// on another key proves the rest are already clear of this one. Pebble's
     /// `findNextEntry` and `findPrevEntry` work the same way.
     ///
-    /// **The order the versions arrive in is not load-bearing**, which is
-    /// worth knowing because it is on the compaction path and this looks like
-    /// that one. `crate::compact`'s merge keeps the *first* version it meets
-    /// of a user key and drops the rest, so it depends on newest-first
-    /// arrival; this picks the highest sequence number the snapshot allows,
-    /// so the arrival order decides only how many times `value_into` runs.
-    /// Flipping the trailer half of [`Heap::less`], in either direction or
-    /// both, answers identically — hand mutation-testing confirms it, where
-    /// the same mutation of the compaction heap is caught at once. Same
-    /// structure, different half of it carrying the weight.
+    /// **The order the versions arrive in decides where a turn ends, not
+    /// which version it takes.** What it takes is the highest sequence
+    /// number the snapshot allows, wherever that arrives, where
+    /// `crate::compact`'s merge, which looks like this one, keeps the
+    /// *first* version it meets. But the trailer test below reads a top
+    /// whose trailer has not moved the way the versions run as another key,
+    /// so a version out of that order would end the turn and come back as a
+    /// key of its own. Every source holds its versions in that order — a
+    /// table and a memtable both sort by internal key — and [`Heap::less`]
+    /// keeps it across them. Flipping the trailer half of [`Heap::less`]
+    /// answered identically before that test; now a flip either way gives
+    /// a key with an older version's value, which the scan tests against a
+    /// model and against Go Pebble catch.
     ///
-    /// Every source ends past the key — forward, past its last version;
-    /// backward, before its first — so the caller can simply go round again.
-    async fn take_newest_visible(
+    /// **Not `async`.** Nearly every turn reads nothing: the next entry is in
+    /// the block a source is on, and so is its value. So this does the turn
+    /// without waiting, and where a source has to read first — a table to
+    /// open, the next block, a value in a value block — it stops there and
+    /// says so, and [`Scan::take_waiting`] does the read and carries on. As
+    /// an `async fn` with the reads inline, every turn paid for the futures
+    /// of the reads it did not make: their state, written and read back
+    /// through memory on each call down to the block (§8).
+    ///
+    /// **Most turns compare no user key.** The first version is on `user`
+    /// when the caller took `user` from the top, as `on_user` says. After
+    /// that, the versions of one user key arrive with their trailers
+    /// strictly falling — rising, going backward — so a top whose trailer
+    /// has not moved that way from the version just stepped past is on
+    /// another key, and only one whose trailer has is compared. Pebble's
+    /// `nextUserKey` makes the same test. Keys written in order are numbered
+    /// in that order, so a scan over them tells nearly every key from the
+    /// last by its trailer; over keys written at random, about half.
+    ///
+    /// The newest visible version so far is in `chosen`, and its value in
+    /// `value`. Every source ends past the key — forward, past its last
+    /// version; backward, before its first — so the caller can simply go
+    /// round again.
+    fn take_newest_visible(
         &mut self,
         user: &[u8],
+        on_user: bool,
         dir: Dir,
         value: &mut Vec<u8>,
-    ) -> Result<Option<(u64, Kind)>> {
-        let mut chosen: Option<(u64, Kind)> = None;
+        chosen: &mut Option<(u64, Kind)>,
+    ) -> Result<Option<Wait>> {
+        // The raw trailer of the version last stepped past.
+        let mut passed: Option<u64> = None;
         while let Some(i) = self.heap.top() {
-            // The trailer, read out of the borrowed key rather than out of a
-            // copy of it. Copying was how this ended the borrow before the
-            // `value_into().await` below, which needs the source mutably —
-            // and it cost one allocation per source per step. Scoping the
-            // borrow to the three scalars this actually needs costs none.
-            let (seq_num, kind, matches) = {
-                let k = InternalKey::decode(self.iters[i].key())?;
-                (k.seq_num, k.kind, k.user_key == user)
+            let encoded = self.iters[i].key();
+            let (user_key, trailer) = key::split_encoded(encoded)?;
+            let on = match passed {
+                None => on_user || user_key == user,
+                Some(last) => {
+                    let onward = match dir {
+                        Dir::Forward => trailer > last,
+                        Dir::Reverse => trailer < last,
+                    };
+                    !onward && user_key == user
+                }
             };
-            if !matches {
+            if !on {
                 break;
             }
+            // The key, decoded once, out of the borrowed bytes rather than a
+            // copy of them: the trailer, and for a version whose value is
+            // taken, what reading that value needs decoded too. The borrow
+            // ends before anything below needs the source mutably.
+            let k = InternalKey::decode(encoded)?;
+            let (seq_num, kind) = (k.seq_num, k.kind);
             // A level waiting at a table it has not opened stands in with
             // that table's bound, which can be at `user` without the table
             // holding it. Opened, it says what it does hold, and the heap is
             // looked at again. One whose bound is past `user` is left
             // waiting: the test above has already told it apart, which is how
             // a level never needed is never opened.
-            if let Source::Level(level) = &mut self.iters[i]
-                && level.is_deferred()
-            {
+            if self.iters[i].is_deferred() {
                 // Except a bound that is the exclusive sentinel at `user`,
                 // which only a table's largest is, and so only going
                 // backward: that table ends before `user` and holds nothing
@@ -1583,13 +1689,10 @@ impl<F: Fs> Scan<F> {
                 // a compaction inside one, leaves the level just so. The
                 // version of `user` taken so far is decided first; the next
                 // turn's `top` opens the table.
-                let k = InternalKey::decode(level.key())?;
-                if k.seq_num == key::SEQ_NUM_MAX && k.kind == Kind::RangeDelete {
+                if seq_num == key::SEQ_NUM_MAX && kind == Kind::RangeDelete {
                     break;
                 }
-                level.realize().await?;
-                self.heap.stepped(&self.iters)?;
-                continue;
+                return Ok(Some(Wait::Open(i)));
             }
             // A version written after this scan began is not its business.
             if visible_at(seq_num, self.snapshot, self.batch_snapshot)
@@ -1597,18 +1700,63 @@ impl<F: Fs> Scan<F> {
             {
                 // Into the buffer the scan already holds, which a later
                 // version with a higher sequence number simply overwrites:
-                // `value_into` clears before it writes, so what is left at
+                // the read clears it before it writes, so what is left at
                 // the end is the newest visible version's and nothing else's.
-                self.iters[i].value_into(value).await?;
-                chosen = Some((seq_num, kind));
+                if !self.iters[i].value_now(k, value)? {
+                    return Ok(Some(Wait::Value(i)));
+                }
+                *chosen = Some((seq_num, kind));
             }
-            match dir {
-                Dir::Forward => self.iters[i].next().await?,
-                Dir::Reverse => self.iters[i].prev().await?,
+            if !self.iters[i].step(dir)? {
+                return Ok(Some(Wait::Cross(i)));
             }
             self.heap.stepped(&self.iters)?;
+            passed = Some(trailer);
         }
-        Ok(chosen)
+        Ok(None)
+    }
+
+    /// Does the read [`Scan::take_newest_visible`] stopped at, `wait`, and
+    /// carries on with the turn until every source is past `user`.
+    ///
+    /// A value read here is the version's, taken as it is read; the source
+    /// stays on it, and the turn that follows finds it taken — its sequence
+    /// number is no longer above the chosen one's — and steps past it.
+    async fn take_waiting(
+        &mut self,
+        mut wait: Wait,
+        user: &[u8],
+        dir: Dir,
+        value: &mut Vec<u8>,
+        chosen: &mut Option<(u64, Kind)>,
+    ) -> Result<()> {
+        loop {
+            match wait {
+                Wait::Open(i) => {
+                    if let Source::Level(level) = &mut self.iters[i] {
+                        level.realize().await?;
+                    }
+                    self.heap.stepped(&self.iters)?;
+                }
+                Wait::Value(i) => {
+                    let k = InternalKey::decode(self.iters[i].key())?;
+                    if let Source::Level(level) = &self.iters[i] {
+                        level.value_into(k, value).await?;
+                    }
+                    *chosen = Some((k.seq_num, k.kind));
+                }
+                Wait::Cross(i) => {
+                    if let Source::Level(level) = &mut self.iters[i] {
+                        level.cross(dir).await?;
+                    }
+                    self.heap.stepped(&self.iters)?;
+                }
+            }
+            match self.take_newest_visible(user, false, dir, value, chosen)? {
+                Some(next) => wait = next,
+                None => return Ok(()),
+            }
+        }
     }
 
     /// Whether the newest version of `user` is a live value — and when a

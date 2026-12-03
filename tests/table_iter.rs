@@ -722,6 +722,25 @@ async fn a_disk_without_a_second_open_serves_a_long_scan_through_its_own() {
     assert!(!fs.advised_random(&path));
 }
 
+/// The value alone, as a compaction and a snapshot lookup read it, is the
+/// entry's: the ones in value blocks included, which the `valueblocks`
+/// fixture's older versions are, and over whatever the buffer held.
+#[compio::test]
+async fn the_value_alone_is_the_entrys() {
+    for name in FIXTURES {
+        let (_env, table) = open(name).await;
+        let mut value = b"left over from another value".to_vec();
+        let mut it = table.iter();
+        it.first().await.expect("first");
+        while it.is_valid() {
+            let e = it.entry().await.expect("entry");
+            it.value_into(&mut value).await.expect("value");
+            assert_eq!(value, e.value, "{name}");
+            it.next().await.expect("next");
+        }
+    }
+}
+
 #[compio::test]
 async fn every_entry_can_be_sought_and_stepped_away_from() {
     // Exhaustive rather than sampled: for each entry, seek to it, step

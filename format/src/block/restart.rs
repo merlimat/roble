@@ -47,7 +47,7 @@
 use std::ops::Range;
 
 use crate::TableFormat;
-use crate::block::{Block, Entry, decode_value};
+use crate::block::{Block, Entry, Value, decode_value};
 use crate::error::{Error, Result};
 use crate::key::{self, InternalKey};
 use crate::varint;
@@ -65,6 +65,7 @@ struct Raw {
 }
 
 /// Decodes the entry header at `pos`, without assembling its key.
+#[inline]
 fn decode_entry(entries: &[u8], pos: usize) -> Result<Raw> {
     let src = &entries[pos..];
     let (shared, n1) = varint::uvarint32(src)?;
@@ -99,6 +100,7 @@ struct Parts<'a> {
     num_restarts: usize,
 }
 
+#[inline]
 fn parts_of<'a>(block: &Block<'a>) -> Parts<'a> {
     let (entries, restarts, num_restarts) = block.parts();
     Parts {
@@ -441,6 +443,7 @@ impl Cursor {
     }
 
     /// Whether the cursor is on an entry.
+    #[inline]
     pub fn is_valid(&self) -> bool {
         self.valid
     }
@@ -449,6 +452,7 @@ impl Cursor {
     ///
     /// # Panics
     /// If the cursor is not on an entry; check [`Cursor::is_valid`] first.
+    #[inline]
     pub fn key(&self) -> &[u8] {
         assert!(self.valid, "key() on a cursor that is not on an entry");
         &self.key
@@ -458,14 +462,34 @@ impl Cursor {
     ///
     /// # Panics
     /// If the cursor is not on an entry.
+    #[inline]
     pub fn value<'b>(&self, block: &Block<'b>) -> &'b [u8] {
         assert!(self.valid, "value() on a cursor that is not on an entry");
         let (entries, _, _) = block.parts();
         &entries[self.value.clone()]
     }
 
+    /// The same, from `data`, the bytes the block was made from, with no
+    /// [`Block`] made over them.
+    ///
+    /// A block's entries start at its first byte, so the range the cursor
+    /// holds for the value is a range of those bytes as they are, and the
+    /// restart array a [`Block`] finds at their end is no part of reading
+    /// it. The range was checked against the entries when the cursor was
+    /// placed, so it falls inside them.
+    ///
+    /// # Panics
+    /// If the cursor is not on an entry, or `data` is too short to be the
+    /// block's bytes.
+    #[inline]
+    pub fn value_in<'b>(&self, data: &'b [u8]) -> &'b [u8] {
+        assert!(self.valid, "value() on a cursor that is not on an entry");
+        &data[self.value.clone()]
+    }
+
     /// Places the cursor on the entry at `pos`, chaining from the key already
     /// held when `keep_key` is set and starting fresh otherwise.
+    #[inline]
     fn place(&mut self, parts: &Parts<'_>, pos: usize, keep_key: bool) -> Result<()> {
         let raw = decode_entry(parts.entries, pos)?;
         if !keep_key {
@@ -555,6 +579,7 @@ impl Cursor {
 
     /// Steps to the next entry, becoming invalid at the end of the block.
     #[allow(clippy::should_implement_trait)]
+    #[inline]
     pub fn next(&mut self, block: &Block<'_>) -> Result<()> {
         if !self.valid {
             return Ok(());
@@ -799,20 +824,44 @@ impl DataCursor {
     }
 
     /// Whether the cursor is on an entry.
+    #[inline]
     pub fn is_valid(&self) -> bool {
         self.inner.is_valid()
     }
 
     /// The current entry's encoded internal key.
+    #[inline]
     pub fn raw_key(&self) -> &[u8] {
         self.inner.key()
     }
 
     /// The current entry, with its key and value decoded.
+    #[inline]
     pub fn entry<'b>(&self, block: &Block<'b>) -> Result<Entry<'b, '_>> {
         let key = InternalKey::decode(self.inner.key())?;
         let value = decode_value(self.format, key, self.inner.value(block))?;
         Ok(Entry { key, value })
+    }
+
+    /// The current entry's value, out of `data`, the bytes the block was made
+    /// from, for a caller that has decoded the entry's key already, as `key`.
+    ///
+    /// What [`DataCursor::entry`] gives of the value, less the two things a
+    /// caller stepping through a block has done by then: decoding the key,
+    /// which it compared to get here, and making the [`Block`], whose restart
+    /// array reading a value does not need ([`Cursor::value_in`]).
+    ///
+    /// # Panics
+    /// If the cursor is not on an entry, or `data` is too short to be the
+    /// block's bytes.
+    #[inline]
+    pub fn value_in<'b>(&self, data: &'b [u8], key: InternalKey<'_>) -> Result<Value<'b>> {
+        debug_assert_eq!(
+            InternalKey::decode(self.inner.key()).ok(),
+            Some(key),
+            "the key of the entry the cursor is on"
+        );
+        decode_value(self.format, key, self.inner.value_in(data))
     }
 
     /// Positions on the first entry.
@@ -827,11 +876,13 @@ impl DataCursor {
 
     /// Steps forward.
     #[allow(clippy::should_implement_trait)]
+    #[inline]
     pub fn next(&mut self, block: &Block<'_>) -> Result<()> {
         self.inner.next(block)
     }
 
     /// Steps backward.
+    #[inline]
     pub fn prev(&mut self, block: &Block<'_>) -> Result<()> {
         self.inner.prev(block)
     }

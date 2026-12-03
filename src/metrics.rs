@@ -575,6 +575,7 @@ impl Errors {
 pub(crate) struct Counter(Option<LocalCounter>);
 
 impl Counter {
+    #[inline]
     pub(crate) fn add(&self, n: u64) {
         if let Some(counter) = &self.0 {
             counter.add(n);
