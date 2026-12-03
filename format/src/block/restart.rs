@@ -67,6 +67,16 @@ struct Raw {
 /// Decodes the entry header at `pos`, without assembling its key.
 #[inline]
 fn decode_entry(entries: &[u8], pos: usize) -> Result<Raw> {
+    decode_entry_inlined(entries, pos)
+}
+
+/// [`decode_entry`], always inlined, for the loop that rescans an interval
+/// ([`Behind::keep_at`]). Called there, the decode was a call per entry,
+/// and half of the samples in it were its prologue and epilogue. Everything
+/// else calls `decode_entry`, which inlines this into itself, so no other
+/// caller's code changes.
+#[inline(always)]
+fn decode_entry_inlined(entries: &[u8], pos: usize) -> Result<Raw> {
     let src = &entries[pos..];
     let (shared, n1) = varint::uvarint32(src)?;
     let (unshared, n2) = varint::uvarint32(&src[n1..])?;
@@ -442,9 +452,12 @@ impl Behind {
     /// Refuses an entry that shares more bytes than that key has, which with
     /// nothing kept is any at all: what the two refusals in
     /// [`Cursor::place`] refuse.
-    #[inline]
+    ///
+    /// Always inlined, decode and all, so that a rescan is one loop with no
+    /// call in it but the two copies.
+    #[inline(always)]
     fn keep_at(&mut self, entries: &[u8], pos: usize) -> Result<(usize, usize)> {
-        let raw = decode_entry(entries, pos)?;
+        let raw = decode_entry_inlined(entries, pos)?;
         let below = self.entries.last().map_or(0, |e| e.key_at);
         let at = self.keys.len();
         if raw.shared > at - below {
@@ -1333,6 +1346,26 @@ mod tests {
         c.prev(&block).expect("prev");
         assert_eq!(c.key(), &keys[15][..]);
         assert_eq!((c.rescans, kept(&c)), (3, 3));
+    }
+
+    #[test]
+    fn a_cursor_stepped_off_the_end_steps_back_onto_nothing_it_kept() {
+        // `last` keeps the entries before the last one, the top of them
+        // ending where the last starts, and a step forward off the end leaves
+        // the cursor there, on no entry. Taking a kept entry then would move
+        // a cursor that is on none: `prev_kept` says no, and `prev` leaves it
+        // where it is, as it does any cursor that ran off an end.
+        let keys = numbered(6);
+        let bytes = build(&keys, 4, false);
+        let block = Block::new(&bytes).expect("block");
+        let mut c = Cursor::new();
+        c.last(&block).expect("last");
+        c.next(&block).expect("next");
+        assert!(!c.is_valid(), "off the end");
+        assert!(!c.prev_kept(), "nothing to step back onto");
+        assert_eq!(kept(&c), 1, "what `last` kept, untouched");
+        c.prev(&block).expect("prev");
+        assert!(!c.is_valid(), "still off the end");
     }
 
     /// Keys shaped like the benchmark's, `/shard-0000/bucket-NN/key-N…`,
