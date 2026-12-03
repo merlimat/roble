@@ -1799,13 +1799,62 @@ How these were measured:
     key accessor;
   - the range-deletion check is 9%;
   - copies are 7%.
-- **Reverse:** a third of a step is the block cursor's backward step,
-  `Cursor::prev`, and the rescan from a restart point under it. Pebble's block
-  iterator avoids that by caching the entries of the restart interval it walks
-  back through.
+- **Reverse,** at 140 batches:
+  - the turn is half of a step: `retreat`, `take_newest_visible` and
+    `visible`. The step onto a kept entry is now inlined into
+    `take_newest_visible`, which grew from 14% to 21% of a step;
+  - copies are 16%, up from 8% before the change below. The rescan copies
+    each key's shared prefix from the key before it, and each step copies a
+    key back onto the cursor, where Pebble's iterator points into its cache;
+  - in memcpy, 43% of the samples now fall on its first load from the source,
+    where before its store led. That points at the copy of a shared prefix
+    waiting on the stores that wrote the key before it a moment earlier. It
+    was not measured further;
+  - the block cursor's backward step and its rescan are 12%, down from 35%.
 - **Lending** the key and value instead of copying them was not tried.
   - memcpy bounds what it could save, at about 7% of a step.
   - Part of that 7% is the cursor assembling the key, which lending would keep.
+
+**The reverse step's block cursor.** It already kept the entries of the
+interval it rescans (`Behind`), as Pebble's block iterator does (`cached`,
+`cachedBuf`). What a third of a step went to was the work around that cache:
+- **Every step.** Each one was a call across the crate boundary, and rebuilt
+  the block it stepped in.
+- **Every entry the rescan decoded.** Each one cost a call to `place`, one to
+  the decode and one to `keep`, and its key was assembled on the cursor and
+  then copied whole into the cache.
+
+Now a step onto a kept entry is inlined and reads nothing of the block. The
+rescan is one loop, with no call in it but its copies, that writes each key
+once.
+
+| `scan-rev`, CPU a record | 25 batches | 140 batches | 140 batches, 8 MiB of blocks |
+| --- | --- | --- | --- |
+| before, two builds | 46.8, 47.3 ns | 49.5, 50.4 ns | 59.5, 59.1 ns |
+| now | 42.5 ns | 45.6 ns | 53.4 ns |
+| now, to each build | 0.904, 0.904 | 0.908, 0.912 | 0.896, 0.882 |
+
+- **Runs.** Five rounds in each cell, with the arms rotated each round. Each
+  ratio is the median of the per-round ones. The change ran below both builds
+  in 5, 4 and 4 rounds.
+- **Before.** The tables above describe the tree before this change, measured
+  in their own rounds. Its row here is that tree again, built twice and
+  measured in the same rounds as the change.
+- **A/A.** The two builds came out at medians of 1.000, 1.006 and 1.016 of
+  each other, with single rounds from 0.84 to 1.13.
+- **The rule.** It was fixed before the first cell was read: 0.97 or below
+  against each build, in at least four rounds of five, in two cells of three.
+- **Nothing else moved.**
+  - Forward scans came out at 1.005 to 1.040 of the builds, above both in 3,
+    3 and 2 rounds of five. At 140 batches they came out 0.3% to 1.3% above
+    those of the first half alone (below), in every round.
+  - At 25 batches, `get` came out at 0.975 and 0.970, and `floor` at 1.017
+    and 1.014.
+  - None of these reached 1.03 against both builds, the rule's mark for a
+    regression.
+- **The first half alone.** The inlined step onto a kept entry, with the
+  rescan unchanged, came out at 0.96 to 0.97 at 256 MiB of blocks, and tied
+  at 8 MiB.
 
 **What the laptop measured.** On an M-series laptop, a step whose block is
 already in the block cache cost about 28 ns, and taking work out of it
