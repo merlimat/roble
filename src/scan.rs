@@ -52,18 +52,20 @@
 //! Without it a `floor` landing above a deleted tenth of a store stepped
 //! back through every key of that tenth, reading every block of it.
 //!
-//! Two rewrites of this loop were built, measured and thrown away: lending a
-//! value rather than copying it into the caller's buffer (1.01), and
-//! replacing the two passes over the sources with a single merged stream
-//! (0.921). Both remove real work, and the step is not waiting on work — §8
-//! has the measurement and what follows from it.
+//! Two rewrites of this loop were built on a laptop, measured and thrown
+//! away: lending a value rather than copying it into the caller's buffer
+//! (1.01), and replacing the two passes over the sources with a single
+//! merged stream (0.921). The [`Heap`] below is neither. It removes the
+//! O(sources) term from a step rather than shaving instructions off it,
+//! which the stream rewrite kept, and folds the second pass into the heap
+//! that replaced the first.
 //!
-//! The [`Heap`] below is not a third of those, and the distinction is §8's
-//! own: the three changes that did pay were asymptotic rather than constant,
-//! and this one removes the O(sources) term from a step instead of shaving
-//! instructions off it. The thrown-away stream rewrite restructured the two
-//! passes while keeping that term; this removes it, and folds the second pass
-//! into the heap that replaced the first.
+//! On Linux the contents of the loop did measure. Three changes took a warm
+//! forward step from 74 ns of CPU to 34, and a reverse one from 84 to 48:
+//! decoding each entry once and reading its value out of the block's bytes,
+//! a turn of the merge that makes no future unless a source has to read
+//! ([`Scan::take_newest_visible`]), and telling a key from the last by its
+//! trailer. §8 has the measurements.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -1586,16 +1588,19 @@ impl<F: Fs> Scan<F> {
     /// on another key proves the rest are already clear of this one. Pebble's
     /// `findNextEntry` and `findPrevEntry` work the same way.
     ///
-    /// **The order the versions arrive in is not load-bearing**, which is
-    /// worth knowing because it is on the compaction path and this looks like
-    /// that one. `crate::compact`'s merge keeps the *first* version it meets
-    /// of a user key and drops the rest, so it depends on newest-first
-    /// arrival; this picks the highest sequence number the snapshot allows,
-    /// so the arrival order decides only how many times a value is read.
-    /// Flipping the trailer half of [`Heap::less`], in either direction or
-    /// both, answers identically — hand mutation-testing confirms it, where
-    /// the same mutation of the compaction heap is caught at once. Same
-    /// structure, different half of it carrying the weight.
+    /// **The order the versions arrive in decides where a turn ends, not
+    /// which version it takes.** What it takes is the highest sequence
+    /// number the snapshot allows, wherever that arrives, where
+    /// `crate::compact`'s merge, which looks like this one, keeps the
+    /// *first* version it meets. But the trailer test below reads a top
+    /// whose trailer has not moved the way the versions run as another key,
+    /// so a version out of that order would end the turn and come back as a
+    /// key of its own. Every source holds its versions in that order — a
+    /// table and a memtable both sort by internal key — and [`Heap::less`]
+    /// keeps it across them. Flipping the trailer half of [`Heap::less`]
+    /// answered identically before that test; now a flip either way gives
+    /// a key with an older version's value, which the scan tests against a
+    /// model and against Go Pebble catch.
     ///
     /// **Not `async`.** Nearly every turn reads nothing: the next entry is in
     /// the block a source is on, and so is its value. So this does the turn

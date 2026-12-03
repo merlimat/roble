@@ -548,12 +548,11 @@ impl<D: Disk> OpenTable<D> {
     /// Takes the entry a cursor is on, following a value-block handle.
     ///
     /// Not written in terms of [`Self::entry_into`], though it reads as
-    /// though it could be. This is a scan's per-step path — `take_newest_visible`
-    /// calls it for every record it returns — and routing it through the
-    /// buffer form measured 5% slower on a forward scan over fourteen tables
-    /// (0.946, over six paired runs, 0.907 to 0.961). The two bodies are
-    /// parallel because the ownership differs, not by oversight; what they
-    /// share, the refusal below, is shared.
+    /// though it could be. When this was a scan's per-step path, routing it
+    /// through the buffer form measured 5% slower on a forward scan over
+    /// fourteen tables (0.946, over six paired runs, 0.907 to 0.961). The two
+    /// bodies are parallel because the ownership differs, not by oversight;
+    /// what they share, the refusal below, is shared.
     async fn entry(
         &self,
         block: &Block<'_>,
@@ -716,14 +715,14 @@ async fn fetch<D: Disk>(
 /// dearer than forward for the reason §4 gives: within a block, stepping back
 /// rescans from a restart point, once an interval.
 ///
-/// Rebuilding the block from those bytes on every step — `self` to the `Rc`
-/// to the `Vec` to the data, and twice a record, once to move the cursor and
-/// once to read the value it landed on — looks like the thing to remove, and
-/// is not. Dropping the clone, keeping the parsed shape, and holding the
-/// block beside its bytes behind `unsafe` were each built and measured:
-/// together they are some 2 ns of a 28 ns step, and each one that grows this
-/// struct costs a reverse scan more than it saves. What the step is actually
-/// spending, and why that makes the loop the wrong place to look, is §8.
+/// A step rebuilds the block from those bytes once — `self` to the `Rc` to
+/// the `Vec` to the data — to move the cursor. The value it lands on is read
+/// straight out of the bytes ([`DataCursor::value_in`]), not through a
+/// second block. Dropping the clone, keeping the parsed shape, and holding
+/// the block beside its bytes behind `unsafe` were each built and measured
+/// on a laptop: together some 2 ns of a 28 ns step, and each one that grows
+/// this struct costs a reverse scan more than it saves. What a step spends
+/// on Linux, and what came out of it, is §8.
 pub struct TableIter<D: Disk> {
     table: Rc<OpenTable<D>>,
     /// What this iterator's block reads do with what they fetch.
