@@ -66,20 +66,11 @@ struct Raw {
 
 /// Decodes the entry header at `pos`, without assembling its key.
 ///
-/// Never inlined, so that a step forward and a seek call it rather than carry
-/// the whole decode: only the rescan inlines it, through
-/// [`decode_entry_inlined`]. Left `#[inline]`, this wrapper was inlined,
-/// decode and all, into each of its callers.
-#[inline(never)]
-fn decode_entry(entries: &[u8], pos: usize) -> Result<Raw> {
-    decode_entry_inlined(entries, pos)
-}
-
-/// [`decode_entry`], always inlined, for the loop that rescans an interval
-/// ([`Behind::keep_at`]). Called there, the decode was a call per entry,
-/// and half of the samples in it were its prologue and epilogue.
+/// Always inlined, so that the loop that rescans an interval
+/// ([`Behind::keep_at`]) makes no call per entry: called there, half of the
+/// decode's samples were its prologue and epilogue.
 #[inline(always)]
-fn decode_entry_inlined(entries: &[u8], pos: usize) -> Result<Raw> {
+fn decode_entry(entries: &[u8], pos: usize) -> Result<Raw> {
     let src = &entries[pos..];
     let (shared, n1) = varint::uvarint32(src)?;
     let (unshared, n2) = varint::uvarint32(&src[n1..])?;
@@ -460,7 +451,7 @@ impl Behind {
     /// call in it but the two copies.
     #[inline(always)]
     fn keep_at(&mut self, entries: &[u8], pos: usize) -> Result<(usize, usize)> {
-        let raw = decode_entry_inlined(entries, pos)?;
+        let raw = decode_entry(entries, pos)?;
         let below = self.entries.last().map_or(0, |e| e.key_at);
         let at = self.keys.len();
         if raw.shared > at - below {
