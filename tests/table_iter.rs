@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use roble::__private::{COMPACTION_READAHEAD, Caching, OpenTable};
 use roble::sim::{SimEnv, SimFs};
-use roble::{Access, Caches, Disk, Fs, WriteBuf};
+use roble::{Access, Caches, Disk, Fs, ReadBuf, WriteBuf};
 use roble_format::block::{Codec, Value};
 use roble_format::sst::{Table, TableWriter, WriterOptions};
 
@@ -534,19 +534,25 @@ fn data_blocks(bytes: &[u8]) -> (Vec<roble_format::BlockHandle>, u64) {
     (handles, end)
 }
 
-/// A scan going forward through a long table asks the disk for the blocks
-/// ahead of it after each window it reads, so that the next window is on its
-/// way while it walks this one; from early on, and with nothing past the last
-/// data block, where the structures read at open sit.
+/// A scan going forward through a long table reads on, from early in it,
+/// through an open of the file the disk may read ahead of
+/// ([`Disk::reopen_sequential`]): one open, made once, through which every
+/// block from there to the last data block is read, each once and in order.
 ///
-/// The asks overlap rather than leave gaps: each starts where the window just
-/// read ends, and reaches at least as far as the next window will.
+/// A seek back on the same iterator reads through the table's own open
+/// again, which nothing reads ahead of, until a walk forward is long again.
+/// The block cache holds less than half the table, so that the walk after
+/// the seek reads its blocks again rather than finding them all cached.
 #[compio::test]
-async fn a_long_forward_scan_asks_for_the_blocks_ahead_of_it() {
-    let bytes = records(40_000, 200, Codec::None);
+async fn a_long_forward_scan_reads_on_through_an_open_of_its_own() {
+    let bytes = records(80_000, 200, Codec::None);
+    let want = expected(&bytes);
     let (handles, end) = data_blocks(&bytes);
     let start = handles[0].offset;
-    let (env, table) = open_over(bytes, &Caches::default()).await;
+    assert!(end - start > 16 << 20, "a table of {} bytes", end - start);
+    let caches: Caches<SimFs> = Caches::new(16, 8 << 20);
+    let (env, table) = open_over(bytes, &caches).await;
+    let path = Path::new("/t/000001.sst");
 
     let mut it = table.iter();
     it.first().await.expect("first");
@@ -555,37 +561,51 @@ async fn a_long_forward_scan_asks_for_the_blocks_ahead_of_it() {
         walked += 1;
         it.next().await.expect("next");
     }
-    assert_eq!(walked, 40_000);
+    assert_eq!(walked, 80_000);
+    assert_eq!(env.sim().reopened_sequential(path), 1, "opens made");
 
-    let asked = env.sim().prefetched(Path::new("/t/000001.sst"));
+    let reads = env.sim().read_sequentially(path);
     assert!(
-        !asked.is_empty(),
-        "a scan through {} blocks asked for none ahead of it",
+        !reads.is_empty(),
+        "a scan through {} blocks read none through its own open",
         handles.len()
     );
     assert!(
-        asked[0].0 - start < 1 << 20,
-        "the first ask came {} bytes into the table",
-        asked[0].0 - start
+        reads[0].0 - start < 1 << 20,
+        "the first read through it came {} bytes into the table",
+        reads[0].0 - start
     );
-    let mut reached = asked[0].0;
-    for &(offset, len) in &asked {
-        assert!(
-            len > 0 && start <= offset && offset + len <= end,
-            "an ask for {len} bytes at {offset}, outside the blocks at {start}..{end}"
-        );
-        assert!(offset <= reached, "nothing asked for {reached}..{offset}");
-        reached = reached.max(offset + len);
+    let mut reached = reads[0].0;
+    for &(offset, len) in &reads {
+        assert_eq!(offset, reached, "a read of {len} bytes at {offset}");
+        reached = offset + len;
     }
-    assert_eq!(reached, end, "the asks stopped short of the last block");
+    assert_eq!(reached, end, "the reads stopped short of the last block");
+
+    let before = env.sim().bytes_read();
+    it.seek_ge(&want[10_000].0).await.expect("seek_ge");
+    for _ in 0..1_000 {
+        assert!(it.is_valid());
+        it.next().await.expect("next");
+    }
+    assert!(
+        env.sim().bytes_read() > before,
+        "the walk after the seek found every block cached"
+    );
+    assert_eq!(
+        env.sim().read_sequentially(path),
+        reads,
+        "a short walk from a seek read through the scan's own open"
+    );
+    assert_eq!(env.sim().reopened_sequential(path), 1, "opens made");
 }
 
-/// What asks for nothing ahead: a scan that stops within its first windows,
-/// as a short one does; a compaction's walk, which reads ahead in spans of its
+/// What opens nothing more: a scan that stops within its first windows, as
+/// a short one does; a compaction's walk, which reads ahead in spans of its
 /// own; a scan going backwards; and a scan over blocks already cached, which
 /// reads no window at all.
 #[compio::test]
-async fn short_compaction_backward_and_cached_walks_ask_for_nothing_ahead() {
+async fn short_compaction_backward_and_cached_walks_open_nothing_more() {
     let bytes = records(40_000, 200, Codec::None);
     let want = expected(&bytes);
     let caches: Caches<SimFs> = Caches::new(16, 64 << 20);
@@ -599,8 +619,8 @@ async fn short_compaction_backward_and_cached_walks_ask_for_nothing_ahead() {
     }
     assert!(it.is_valid());
     assert_eq!(
-        env.sim().prefetched(path),
-        [],
+        env.sim().reopened_sequential(path),
+        0,
         "a scan of a thousand records"
     );
 
@@ -626,8 +646,80 @@ async fn short_compaction_backward_and_cached_walks_ask_for_nothing_ahead() {
             }
         }
         assert_eq!(walked, 40_000, "{what}");
-        assert_eq!(env.sim().prefetched(path), [], "{what}");
+        assert_eq!(env.sim().reopened_sequential(path), 0, "{what}");
     }
+}
+
+/// A disk with only what the trait requires, so that the hints it leaves out
+/// take the trait's defaults: no advice, and no second open for a long walk.
+struct Plain(roble::sim::SimDisk);
+
+impl Disk for Plain {
+    type Class = ();
+
+    async fn len(&self) -> roble::Result<u64> {
+        self.0.len().await
+    }
+
+    async fn read(&self, buf: ReadBuf, offset: u64, class: ()) -> (roble::Result<()>, ReadBuf) {
+        self.0.read(buf, offset, class).await
+    }
+
+    async fn write(&self, buf: WriteBuf, offset: u64, class: ()) -> (roble::Result<()>, WriteBuf) {
+        self.0.write(buf, offset, class).await
+    }
+
+    async fn sync(&self, class: ()) -> roble::Result<()> {
+        self.0.sync(class).await
+    }
+
+    async fn set_len(&self, len: u64) -> roble::Result<()> {
+        self.0.set_len(len).await
+    }
+}
+
+/// A disk with no second open to give serves a long forward scan through the
+/// one it has, every block of it, and is told nothing it has no use for.
+#[compio::test]
+async fn a_disk_without_a_second_open_serves_a_long_scan_through_its_own() {
+    let bytes = records(40_000, 200, Codec::None);
+    let (handles, end) = data_blocks(&bytes);
+    let start = handles[0].offset;
+    let env = SimEnv::new();
+    let fs: &SimFs = env.sim();
+    fs.mkdir_all(Path::new("/t")).await.expect("mkdir");
+    let path = PathBuf::from("/t/000001.sst");
+    let disk = fs.create(&path).await.expect("create");
+    let (result, _) = disk.write(WriteBuf::new(bytes), 0, ()).await;
+    result.expect("write");
+    disk.close().await.expect("close");
+    let disk = Plain(fs.open(&path, Access::ReadOnly).await.expect("open"));
+    let table = std::rc::Rc::new(
+        OpenTable::open(
+            1,
+            disk,
+            roble::__private::block_cache(&Caches::<SimFs>::default(), 0),
+        )
+        .await
+        .expect("open table"),
+    );
+
+    let before = fs.bytes_read();
+    let mut it = table.iter();
+    it.first().await.expect("first");
+    let mut walked = 0;
+    while it.is_valid() {
+        walked += 1;
+        it.next().await.expect("next");
+    }
+    assert_eq!(walked, 40_000);
+    assert_eq!(
+        fs.bytes_read() - before,
+        end - start,
+        "the walk's bytes against its blocks'"
+    );
+    assert_eq!(fs.reopened_sequential(&path), 0);
+    assert!(!fs.advised_random(&path));
 }
 
 #[compio::test]

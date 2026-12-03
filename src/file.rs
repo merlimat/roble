@@ -242,8 +242,11 @@ impl Disk for FileDisk {
         advise_random(&self.file);
     }
 
-    fn prefetch(&self, offset: u64, len: u64) {
-        prefetch(&self.file, offset, len);
+    // Elsewhere a table is not advised random, so the kernel reads ahead of
+    // a scan through the open it has, and the default's `None` is right.
+    #[cfg(target_os = "linux")]
+    async fn reopen_sequential(&self) -> Option<FileDisk> {
+        reopen_sequential(&self.file).map(|file| FileDisk { file })
     }
 
     async fn sync(&self, _class: ()) -> Result<()> {
@@ -287,32 +290,36 @@ fn advise_random(file: &File) {
 #[cfg(not(target_os = "linux"))]
 fn advise_random(_file: &File) {}
 
-/// Asks the kernel to start reading `len` bytes of `file` at `offset` into
-/// the page cache, and returns without waiting for them ([`Disk::prefetch`]).
+/// Opens the file `file` is open on again, advised `POSIX_FADV_SEQUENTIAL`,
+/// for a walk to its end that the kernel reads ahead of
+/// ([`Disk::reopen_sequential`]).
 ///
-/// `POSIX_FADV_WILLNEED`, which reads whatever else the file was advised,
-/// `POSIX_FADV_RANDOM` included. Its result is not looked at, for the reasons
-/// [`advise_random`]'s is not: if it failed, the read that wanted the bytes
-/// would wait for them, as it would have without the hint.
+/// A new open file description, not a duplicate of the descriptor: advice
+/// holds for one description, so this one's leaves `file` advised random,
+/// and the kernel keeps the read-ahead state of each apart.
+///
+/// Through `/proc/self/fd`, which reaches the file the descriptor is open on
+/// rather than whatever its name leads to now. A writer in another process
+/// may have retired the table since it was opened (DESIGN.md §6, "Reading
+/// beside a writer"), and the file without a name is still the one to read.
+///
+/// `None` when the open fails — no `/proc`, or no descriptors left — and the
+/// walk goes on through `file`. The advice's result is not looked at, for
+/// the reasons [`advise_random`]'s is not.
 #[cfg(target_os = "linux")]
-fn prefetch(file: &File, offset: u64, len: u64) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: as in `advise_random`. A table's offsets are far inside what an
-    // `off_t` holds.
+fn reopen_sequential(file: &File) -> Option<File> {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    let again = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    // SAFETY: as in `advise_random`.
     #[allow(unsafe_code)]
     unsafe {
-        libc::posix_fadvise(
-            file.as_raw_fd(),
-            offset as libc::off_t,
-            len as libc::off_t,
-            libc::POSIX_FADV_WILLNEED,
-        );
+        libc::posix_fadvise(again.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
     }
+    // SAFETY: the descriptor was opened just above, and `into_raw_fd` gives
+    // up the only other owner it had.
+    #[allow(unsafe_code)]
+    Some(unsafe { File::from_raw_fd(again.into_raw_fd()) })
 }
-
-/// Elsewhere nothing is read before it is asked for.
-#[cfg(not(target_os = "linux"))]
-fn prefetch(_file: &File, _offset: u64, _len: u64) {}
 
 /// Opens a file, creating it when the open is for writing.
 ///

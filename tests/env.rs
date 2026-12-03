@@ -414,41 +414,88 @@ async fn resident_after_reading(path: &Path, len: usize, advise: bool) -> usize 
     resident(&file)
 }
 
-/// What a prefetch is for, seen from the page cache: a disk told its reads
-/// are random and then told which bytes will be read soon starts reading
-/// those, and only those, without a read that waits for them (DESIGN.md §8).
+/// What a sequential reopen is for, seen from the page cache: through a
+/// second open of a disk told its reads are random, the kernel reads on
+/// ahead of a read, while a read through the disk itself still brings in no
+/// more than it asked for (DESIGN.md §8). The advice holds for each open
+/// apart; were the second to share the first's, the first would read ahead
+/// now too.
 ///
-/// The kernel reads them after the call has returned, and the page cache
-/// counts a page only once it has been read, so the pages are looked for
-/// until they are all there, for as long as a slow disk could take.
+/// The kernel may finish reading ahead after the read has returned, and the
+/// page cache counts a page only once it has been read, so the pages are
+/// looked for until there are more than the read asked for, for as long as
+/// a slow disk could take.
 #[cfg(target_os = "linux")]
 #[compio::test]
-async fn an_advised_disk_reads_what_it_is_told_will_be_read() {
+async fn a_sequential_reopen_reads_ahead_where_its_disk_does_not() {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
     let path = tmp.path().join("000001.sst");
     write_file(&roble::FileFs, &path, &vec![7; 1 << 20]).await;
     let file = std::fs::File::open(&path).expect("open");
-    drop_pages(&file);
-
     let disk = roble::FileFs
         .open(&path, Access::ReadOnly)
         .await
         .expect("open");
     disk.advise_random();
-    let (offset, len) = (256 << 10, 256 << 10);
-    disk.prefetch(offset as u64, len as u64);
-    let want: Vec<usize> = (offset / page_size()..(offset + len) / page_size()).collect();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut held = resident_pages(&file);
-    while held.len() < want.len() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        held = resident_pages(&file);
-    }
-    disk.close().await.expect("close");
+    let again = disk.reopen_sequential().await.expect("a second open");
+
+    let len = 16 << 10;
+    let pages = len / page_size();
+    drop_pages(&file);
+    let (result, _) = disk.read(ReadBuf::with_len(len), 0, ()).await;
+    result.expect("read");
     assert_eq!(
-        held, want,
-        "the page cache should hold the pages asked for and no others"
+        resident(&file),
+        pages,
+        "through the disk advised random the page cache held more than a read of {pages} pages \
+         once the disk had been opened again"
     );
+
+    drop_pages(&file);
+    let (result, _) = again.read(ReadBuf::with_len(len), 0, ()).await;
+    result.expect("read");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut held = resident(&file);
+    while held <= pages && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        held = resident(&file);
+    }
+    again.close().await.expect("close");
+    disk.close().await.expect("close");
+    assert!(
+        held > pages,
+        "through the second open the page cache held {held} pages after a read of {pages}: \
+         the kernel read nothing ahead"
+    );
+}
+
+/// A table may be read on after its file has lost its name, and a long scan
+/// of it opens it again all the same: the second open reaches the file the
+/// disk is open on, not whatever the name leads to now.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn a_disk_opens_again_after_its_file_is_removed() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let path = tmp.path().join("000001.sst");
+    let bytes: Vec<u8> = (0..64 << 10).map(|i: u32| (i % 251) as u8).collect();
+    write_file(&roble::FileFs, &path, &bytes).await;
+    let disk = roble::FileFs
+        .open(&path, Access::ReadOnly)
+        .await
+        .expect("open");
+    std::fs::remove_file(&path).expect("remove");
+    write_file(&roble::FileFs, &path, b"another file of the same name").await;
+
+    let again = disk.reopen_sequential().await.expect("a second open");
+    let (result, buf) = again.read(ReadBuf::with_len(4096), 1000, ()).await;
+    result.expect("read");
+    assert_eq!(
+        buf.as_slice(),
+        &bytes[1000..1000 + 4096],
+        "the second open read another file than the disk's"
+    );
+    again.close().await.expect("close");
+    disk.close().await.expect("close");
 }
 
 /// Drops `file`'s pages from the page cache.

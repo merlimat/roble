@@ -135,10 +135,15 @@ struct State {
     /// is no place to inject a failure, and counting it would move every
     /// operation after it.
     advised_random: std::collections::BTreeSet<PathBuf>,
-    /// The bytes disks were told would be read soon ([`Disk::prefetch`]), in
-    /// the order they were told: the file, the offset and the length. Not
-    /// operations, for the reasons `advised_random` is not.
-    prefetched: Vec<(PathBuf, u64, u64)>,
+    /// The files a disk was opened on again for a walk the disk may read
+    /// ahead of ([`Disk::reopen_sequential`]), once for each time. Not
+    /// operations, for the reasons `advised_random` is not: what an open of
+    /// this kind returns is a hint, and it cannot fail.
+    reopened: Vec<PathBuf>,
+    /// The reads made through those opens, in the order they were made: the
+    /// file, the offset and the length. The reads themselves are operations,
+    /// as every read is.
+    read_sequentially: Vec<(PathBuf, u64, u64)>,
 }
 
 impl State {
@@ -207,13 +212,19 @@ impl SimFs {
         self.state.borrow().advised_random.contains(path)
     }
 
-    /// The bytes a disk opened on `path` has been told will be read soon
-    /// ([`Disk::prefetch`]), as offsets and lengths, in the order it was
-    /// told.
-    pub fn prefetched(&self, path: &Path) -> Vec<(u64, u64)> {
+    /// How many times a disk opened on `path` was opened again for a walk
+    /// the disk may read ahead of ([`Disk::reopen_sequential`]).
+    pub fn reopened_sequential(&self, path: &Path) -> usize {
+        let state = self.state.borrow();
+        state.reopened.iter().filter(|p| *p == path).count()
+    }
+
+    /// The reads made through those opens of `path`, as offsets and lengths,
+    /// in the order they were made.
+    pub fn read_sequentially(&self, path: &Path) -> Vec<(u64, u64)> {
         let state = self.state.borrow();
         state
-            .prefetched
+            .read_sequentially
             .iter()
             .filter(|(p, _, _)| p == path)
             .map(|&(_, offset, len)| (offset, len))
@@ -339,6 +350,7 @@ impl Fs for SimFs {
             fs: self.clone(),
             path: path.to_path_buf(),
             writable: true,
+            sequential: false,
         })
     }
 
@@ -357,6 +369,7 @@ impl Fs for SimFs {
             fs: self.clone(),
             path: path.to_path_buf(),
             writable: access == Access::ReadWrite,
+            sequential: false,
         })
     }
 
@@ -516,6 +529,9 @@ pub struct SimDisk {
     fs: SimFs,
     path: PathBuf,
     writable: bool,
+    /// Whether this is an open made for a walk the disk may read ahead of
+    /// ([`Disk::reopen_sequential`]), whose reads are recorded.
+    sequential: bool,
 }
 
 impl Disk for SimDisk {
@@ -548,6 +564,11 @@ impl Disk for SimDisk {
             );
         }
         state.bytes_read += buf.len() as u64;
+        if self.sequential {
+            state
+                .read_sequentially
+                .push((self.path.clone(), offset, buf.len() as u64));
+        }
         let Some(file) = state.files.get(&self.path) else {
             return (
                 Err(Error::Io(io::Error::new(
@@ -630,12 +651,14 @@ impl Disk for SimDisk {
             .insert(self.path.clone());
     }
 
-    fn prefetch(&self, offset: u64, len: u64) {
-        self.fs
-            .state
-            .borrow_mut()
-            .prefetched
-            .push((self.path.clone(), offset, len));
+    async fn reopen_sequential(&self) -> Option<SimDisk> {
+        self.fs.state.borrow_mut().reopened.push(self.path.clone());
+        Some(SimDisk {
+            fs: self.fs.clone(),
+            path: self.path.clone(),
+            writable: false,
+            sequential: true,
+        })
     }
 
     async fn sync(&self, _class: ()) -> Result<()> {

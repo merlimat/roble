@@ -1016,14 +1016,15 @@ async fn a_lower_at_the_first_key_of_a_table_reads_nothing_of_that_table() {
 
 /// A scan going forward through a level carries the read-ahead it built up
 /// in one table into the next: of each table after the first, the first block
-/// it reads comes with a whole window, and the blocks after that window are
-/// asked for at once ([`Disk::prefetch`]). The first table, which the scan
-/// was sought into, starts from a block at a time, and asks for the blocks
-/// ahead only once it has walked a further window past its first whole one.
+/// it reads comes with a whole window, through an open of the file the disk
+/// may read ahead of ([`Disk::reopen_sequential`]). The first table, which
+/// the scan was sought into, starts from a block at a time, and reads through
+/// such an open only once it has walked a further window past its first
+/// whole one.
 ///
 /// So does a table the scan is sought to afterwards, though the level waits
 /// at it with the last table's iterator, which had read ahead the most: a
-/// short walk from there asks for nothing.
+/// short walk from there reads nothing through one.
 ///
 /// Values a generator's, so that the compression the levels below L0 use
 /// leaves each 16 KiB block about that size. The tables of L1 are half a MiB
@@ -1078,18 +1079,18 @@ async fn a_scan_carries_its_read_ahead_from_table_to_table() {
         let path = dir.join(roble_format::files::table_filename(n));
         let first = env
             .sim()
-            .prefetched(&path)
+            .read_sequentially(&path)
             .first()
             .map(|&(offset, _)| offset);
         if i == 0 {
             assert!(
                 first.is_some_and(|f| f > 256 << 10),
-                "the first table asked first for the blocks at {first:?}"
+                "the first table read through its own open first at {first:?}"
             );
         } else {
             assert!(
                 first.is_some_and(|f| f <= 256 << 10),
-                "table {i} asked first for the blocks at {first:?}, not after its first window"
+                "table {i} read through its own open first at {first:?}, not from its first window"
             );
         }
     }
@@ -1102,16 +1103,16 @@ async fn a_scan_carries_its_read_ahead_from_table_to_table() {
         .to_vec();
     target.push(0);
     let path = dir.join(roble_format::files::table_filename(tables[2]));
-    let asked = env.sim().prefetched(&path).len();
+    let read = env.sim().read_sequentially(&path).len();
     scan.seek_ge(&target).await.expect("seek_ge");
     for _ in 0..1_000 {
         assert!(scan.is_valid());
         scan.next().await.expect("next");
     }
     assert_eq!(
-        env.sim().prefetched(&path).len(),
-        asked,
-        "a short walk from a seek asked for blocks ahead"
+        env.sim().read_sequentially(&path).len(),
+        read,
+        "a short walk from a seek read through an open of its own"
     );
 }
 

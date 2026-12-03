@@ -273,19 +273,24 @@ pub trait Disk: Sized + 'static {
     /// default ignores it.
     fn advise_random(&self) {}
 
-    /// Says that the `len` bytes at `offset` will be read soon, so that the
-    /// disk may start reading them now and the read that wants them finds
-    /// them waiting.
+    /// Opens the file again for a walk from here to its end, which the disk
+    /// may read ahead of; or `None` if it has no such open.
     ///
-    /// What a long forward scan asks for the bytes after each window it reads
-    /// (§8). A table is advised random ([`Disk::advise_random`]), so nothing
-    /// else reads ahead of a scan, and each of its windows would otherwise be
-    /// a wait on the device. Pebble asks the same of its tables with
-    /// `readahead(2)`.
+    /// What a long forward scan reads the rest of a table through (§8). The
+    /// open a table is read through is advised random
+    /// ([`Disk::advise_random`]), so nothing reads ahead of a scan through
+    /// it, and each of its windows would otherwise be a wait on the device.
+    /// A second open of the same file, advised sequential, gets the kernel's
+    /// own read-ahead back for that walk alone, and the reads made through
+    /// the first see nothing of it. Pebble does the same once its own
+    /// read-ahead stops growing (`switchToOSReadahead`).
     ///
-    /// A hint, like [`Disk::advise_random`]: a disk is free to ignore it, and
-    /// it cannot fail. The default ignores it.
-    fn prefetch(&self, _offset: u64, _len: u64) {}
+    /// A hint, like [`Disk::advise_random`]: a disk is free to have no such
+    /// open, and failing to make one is not an error, since the walk can go
+    /// on through this one. The default has none.
+    fn reopen_sequential(&self) -> impl Future<Output = Option<Self>> {
+        async { None }
+    }
 
     /// Makes every finished write durable, and the file's length.
     fn sync(&self, class: Self::Class) -> impl Future<Output = Result<()>>;

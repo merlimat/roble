@@ -1652,45 +1652,51 @@ E and F at 0.83–1.01x. Run alone on the same binaries, five or six rounds
 each, A past memory and `scan-rev`, D, E and F in memory came out at
 0.99–1.04x.
 
-**A long scan asks for what it reads next**, since the advice took its
-read-ahead away as well. Once a scan going forward has walked a window past
-its first whole one, each window it reads asks the kernel for the 4 MiB after
-it (`POSIX_FADV_WILLNEED`, through `Disk::prefetch`), which starts reading
-them and returns at once: the windows after this one are in the page cache,
-or on their way, by the time the scan gets there. A scan moving on to the next
-table of its level carries its read-ahead with it (`TableIter::first_onward`),
-where it would start over from one block, as a seek does; a level sought to a
-table starts it as a seek. Pebble's iterators ask the same of a table with
-`readahead(2)`, 64 to 256 KiB ahead, and once that stops growing reopen the
-table with sequential advice, which hands the scan back to the kernel's own
-read-ahead. Each part was measured on the beyond-memory store:
+**A long scan reads on through an open of its own**, since the advice took
+its read-ahead away as well. Once a scan going forward has walked a window
+past its first whole one, the next window it has to read opens the table's
+file a second time, advised `POSIX_FADV_SEQUENTIAL` (`Disk::reopen_sequential`),
+and the scan reads that window and the rest of the table through it. Advice
+holds for one open file description, and this is a new one, so the kernel
+reads ahead of the scan there and of nothing else: the table's own open,
+which every other read goes through, stays advised random. It is opened
+through `/proc/self/fd`, which reaches the file the table has open even after
+its name is gone. A scan moving on to the next table of its level carries its
+read-ahead with it (`TableIter::first_onward`) and opens that table again at
+its first block, where it would start over from one block, as a seek does; a
+level sought to a table starts it as a seek. Pebble does the same: its
+iterators ask a table for 64 to 256 KiB ahead with `readahead(2)`, and once
+that stops growing reopen it with sequential advice (`switchToOSReadahead`).
+It replaced asks for the 4 MiB after each window read (`POSIX_FADV_WILLNEED`
+on the table's own open), which waited for the same window and carried the
+same way, and the parts were measured with them, on the beyond-memory store:
 
-- The window it waits for keeps short scans from asking. Asking from the
-  first whole window on, 1 MiB ahead, `scan-short` read 1.9x its device bytes;
-  with the window, what it read without asking.
-- How far ahead: at 1 MiB the scan still waited on the device, at 6.15M
-  records a second in one round against 6.94M at 4 MiB. At 4 MiB a profile
-  had it idle 2.9% of the time, against 3.5% with the kernel reading ahead.
-- The carry: 7.04M a second against 6.46M without it, the medians of five
-  rounds each.
+- The window it waits for keeps short scans out. Reading ahead from the
+  first whole window on, 1 MiB at a time, `scan-short` read 1.9x its device
+  bytes; with the window, what it read without.
+- The carry: 7.04M records a second against 6.46M without it, the medians of
+  five rounds each.
 
 **Measured** on the beyond-memory store, the standard bench's scan phases in
 its order (`scan-rev`, `scan`, `scan-short`, 256 MiB), three rounds, against
-S3-FIFO alone, the advice and spans alone, and RocksDB, each figure the median
-of the rounds:
+S3-FIFO alone, the asks and RocksDB, each figure the median of the rounds:
 
-| phase | S3-FIFO alone | advice and spans | with the asks | RocksDB |
+| phase | S3-FIFO alone | with the asks | with the reopen | RocksDB |
 |---|---|---|---|---|
-| `scan`, M records a second | 7.61 | 4.79 | **6.96** | 4.69 |
-| `scan-rev`, M records a second | 4.43 | 4.51 | 4.28 | 1.02 |
-| `scan-short`, k scans a second | 10.9 | 11.8 | 11.7 | 10.9 |
-| `scan-short`, device KiB a scan | 96.1 | 22.3 | 22.2 | 17.4 |
+| `scan`, M records a second | 7.90 | 6.81 | **7.36** | 4.32 |
+| `scan-rev`, M records a second | 4.57 | 4.44 | 4.50 | 1.04 |
+| `scan-short`, k scans a second | 11.4 | 12.2 | 12.0 | 10.5 |
+| `scan-short`, device KiB a scan | 94.4 | 21.9 | 21.9 | 17.4 |
 
-`scan` ran 0.92x S3-FIFO alone's rate (0.78 to 0.92x in the rounds), where
-the advice and spans alone left it at 0.61x, and 1.48x RocksDB's. Its reads reached the
-device 658 KiB at a time on average, against 794 KiB with the kernel reading
-ahead and 215 KiB window by window. `scan-short` read what it read without the
-asks.
+`scan` ran 0.93x S3-FIFO alone's rate (0.92 to 0.96x in the rounds), 1.08x
+the asks' and 1.74x RocksDB's. Over eleven rounds in three sets — these, five
+more in the same order and three of `scan` alone — it ran 0.92x S3-FIFO
+alone's rate and 1.05x the asks'; in one set it swung from 0.68 to 0.98x
+S3-FIFO alone, for a reason not found. The advice and spans alone, measured
+with the asks, had left `scan` at 0.61x. Its reads reached the device about
+1.1 MiB at a time, against 775 KiB with the kernel reading ahead on the
+table's own open and 650 KiB with the asks. `scan-short` read what it read
+with the asks: no short scan walked far enough to open its table again.
 
 What it costs:
 
@@ -1705,38 +1711,54 @@ What it costs:
   is RocksDB's default, and the rule fixed before measuring was to take it if
   CPU, device reads and memory each stayed within S3-FIFO's spread, which they
   did.
-- A long forward scan past memory still runs below S3-FIFO alone's rate,
-  0.92x, at 1.10x its CPU a record. The difference is in the kernel: in two
-  profiles of each, system calls took 23–24% of the scan's CPU against
-  S3-FIFO alone's 12–13%. The asks bring their pages in 4 KiB at a time —
-  98% of the pages entering the page cache during the scan, against 2% with
-  the kernel's read-ahead, whose folios ran up to 512 KiB — and adding them,
-  with the cgroup charge and the reclaim it set off, took 11% of the CPU
-  against 3%. Handing a long scan back to the kernel's read-ahead on a
-  sequentially advised descriptor, as Pebble does, would get the large folios
-  back; it is not done.
-- In memory, a scan pays for the asks only where it reads its windows from the
-  page cache. With every block in a 256 MiB block cache it reads none and asks
-  nothing, and a record cost S3-FIFO alone's CPU (1.00x over five rounds, and
-  S3-FIFO against itself 1.00x). With an 8 MiB block cache every window is
-  read from the page cache, and each asks for 4 MiB the page cache already
-  holds, which the kernel looks up page by page: a profile put 2.5% of the scan's CPU
-  in the asks, and its fastest of five rounds took 96.5 ns a record against
-  S3-FIFO alone's 93.9.
+- A long forward scan past memory still runs below S3-FIFO alone's rate, at
+  1.05–1.07x its CPU a record. The difference is in the kernel, most likely
+  because the second open is a new one on each pass over a table: the kernel
+  keeps the size of the folios it reads ahead into with the open file
+  description, so the second open's read-ahead starts again from 4 KiB pages
+  at each table, and a table, about 4 MB here, ends before they grow far. 24%
+  of the pages entering the page cache during the scan came 4 KiB at a time,
+  against 2% with the kernel reading ahead on the table's own open, which a
+  table keeps from pass to pass, and 98% with the asks. In two profiles of
+  each, adding the pages, with the cgroup charge and the reclaim it set off,
+  took 6% of the CPU against 2%, and the synchronous read-ahead a new open
+  starts each table with took 4% against 0.4%. The opens themselves cost next
+  to nothing: an open of `/proc/self/fd`, its advice and its close took about
+  1.0 µs in a loop, against 0.6 µs to open the file by its name, and a pass
+  opens each table once, about 260 a second here, 0.04% of the CPU. Keeping
+  one such open with each table, shared by its scans as the table's own open
+  is, might keep the folios' size from pass to pass; it is not done.
+- In memory the second open costs a scan little. With every block in a
+  256 MiB block cache a scan reads no window and opens nothing again. With an
+  8 MiB block cache every window is read from the page cache, where the second
+  open's read-ahead finds its pages already in place, while each ask had the
+  kernel look 4 MiB of pages up one by one. Over five rounds at 8 MiB a record
+  cost 0.99x the asks' CPU and 1.00x S3-FIFO alone's, inside S3-FIFO's spread
+  against itself (±3%), which is too wide to show the asks' 2.5%; the fastest
+  rounds took 95.2 ns a record, against 94.7 for S3-FIFO alone and 96.0 with
+  the asks. At 256 MiB, where S3-FIFO against itself spread ±20%, the reopen
+  fell inside that spread in `scan` and `scan-rev`.
 - `scan-rev`, which the kernel does not read ahead for, made as many device
   reads as before. On the advice and spans alone it ran 0.99, 0.95 and 0.88x
   S3-FIFO alone's rate in the standard bench's three rounds, and level in two
-  rounds of the scans alone. A backward walk makes no asks, and with them it
-  read the same bytes in as many device reads as on the advice and spans
-  alone. It ran
-  0.91–0.99x that rate in the three rounds of the table above, and 1.07x in
-  five more run by turns, which spread from 0.89 to 1.59x.
+  rounds of the scans alone. A backward walk never opens its table again, and
+  with the reopen it read the same bytes in as many device reads as with the
+  asks, at 0.99x S3-FIFO alone's rate in the three rounds of the table above.
+- A lookup never opens its table again: YCSB C and D with an 8 MiB block
+  cache made the asks' device reads an operation over the phase (1.00x in
+  both), 0.97 and 0.95x RocksDB's.
 
 The VM these ran on has a disk whose `read_ahead_kb` is 8192, so its kernel
-read ahead as much as 8 MiB, and read each 4 MiB ask whole: the kernel reads
-no more of one `WILLNEED` than the larger of the disk's `read_ahead_kb` and
-`max_sectors_kb`, which on a disk left at the usual 128 KiB is often about a
-MiB. How far any of this moves on such a disk was not measured.
+reads as much as 8 MiB ahead on a table's own open and, advised sequential,
+16 MiB on the second. Set to 128 KiB, the usual default, the reopen ran 0.99x
+the asks' rate and both 1.19–1.21x S3-FIFO alone's, three rounds each: the
+kernel then reads 128 KiB ahead on the table's own open and 256 KiB on the
+second, while it read each 4 MiB ask whole — it reads no more of one
+`WILLNEED` than the larger of `read_ahead_kb` and `max_sectors_kb`, which is
+4 MiB on the VM and often about a MiB elsewhere. So the reopen made about
+three times the asks' device reads, 242 KiB each against 670–710. The VM's
+disk is served from its host's page cache, which makes a device read cheap
+there; what the extra reads cost on a real disk was not measured.
 
 A node runs hundreds of shards, so a per-store budget — encina's model — would
 either waste memory on cold shards or starve hot ones. Dividing one node budget
@@ -2279,10 +2301,12 @@ pub trait Fs: Clone {
 than whole pages, since there is no page size, and it keeps the request classes,
 so a compaction's reads can be told apart from a lookup's — an LSM has more use
 for that than encina does. It also takes two hints: `advise_random`, which a
-store gives each table as it opens it, and `prefetch`, which a long scan gives
-for the bytes after each window it reads. `FileDisk` passes them to the kernel
-as `POSIX_FADV_RANDOM` and `POSIX_FADV_WILLNEED` on Linux, and a disk with no
-use for them need not implement them (§8).
+store gives each table as it opens it, and `reopen_sequential`, a second open
+of the file that a long forward scan reads the rest of a table through. On
+Linux `FileDisk` passes the first to the kernel as `POSIX_FADV_RANDOM`, and
+answers the second with a new open of the same file advised
+`POSIX_FADV_SEQUENTIAL`. A disk with no use for them need not implement them
+(§8).
 
 Two details settled while writing it. A read that cannot be filled whole fails
 with `UnexpectedEof` rather than coming back short: a partly filled buffer
