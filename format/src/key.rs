@@ -87,6 +87,7 @@ pub enum Kind {
 
 impl Kind {
     /// Decodes a kind byte that has already had the obsolete bit cleared.
+    #[inline]
     pub fn from_byte(b: u8) -> Result<Self> {
         Ok(match b {
             0 => Kind::Delete,
@@ -177,6 +178,7 @@ pub(crate) const SEARCH_TRAILER: u64 = (SEQ_NUM_MAX << 8) | 24;
 /// ordering compares: the Pebblev4 obsolete bit lives in the kind byte, and
 /// reassembling a trailer from [`InternalKey`]'s fields would drop it and with
 /// it the ordering between two keys that differ only there.
+#[inline]
 pub fn split_encoded(encoded: &[u8]) -> Result<(&[u8], u64)> {
     if encoded.len() < TRAILER_LEN {
         return Error::truncated("internal key", TRAILER_LEN, encoded.len());
@@ -194,6 +196,7 @@ pub fn split_encoded(encoded: &[u8]) -> Result<(&[u8], u64)> {
 /// The descending trailer is why the newest version of a key is the first one a
 /// forward scan meets, and getting it backwards does not produce an error — it
 /// produces a reader that returns stale values.
+#[inline]
 pub fn compare(a: &[u8], b: &[u8]) -> Result<std::cmp::Ordering> {
     let (a_user, a_trailer) = split_encoded(a)?;
     let (b_user, b_trailer) = split_encoded(b)?;
@@ -281,6 +284,7 @@ pub struct InternalKey<'a> {
 
 impl<'a> InternalKey<'a> {
     /// Splits an encoded internal key into its parts.
+    #[inline]
     pub fn decode(encoded: &'a [u8]) -> Result<Self> {
         if encoded.len() < TRAILER_LEN {
             return Error::truncated("internal key", TRAILER_LEN, encoded.len());

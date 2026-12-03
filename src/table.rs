@@ -548,12 +548,11 @@ impl<D: Disk> OpenTable<D> {
     /// Takes the entry a cursor is on, following a value-block handle.
     ///
     /// Not written in terms of [`Self::entry_into`], though it reads as
-    /// though it could be. This is a scan's per-step path — `take_newest_visible`
-    /// calls it for every record it returns — and routing it through the
-    /// buffer form measured 5% slower on a forward scan over fourteen tables
-    /// (0.946, over six paired runs, 0.907 to 0.961). The two bodies are
-    /// parallel because the ownership differs, not by oversight; what they
-    /// share, the refusal below, is shared.
+    /// though it could be. When this was a scan's per-step path, routing it
+    /// through the buffer form measured 5% slower on a forward scan over
+    /// fourteen tables (0.946, over six paired runs, 0.907 to 0.961). The two
+    /// bodies are parallel because the ownership differs, not by oversight;
+    /// what they share, the refusal below, is shared.
     async fn entry(
         &self,
         block: &Block<'_>,
@@ -568,40 +567,6 @@ impl<D: Disk> OpenTable<D> {
             other => return Err(unreadable(&other)),
         };
         Ok(Entry { key, value })
-    }
-
-    /// The value alone, into a buffer the caller keeps, with no key built.
-    ///
-    /// Two callers want an entry's value and already have its key: a snapshot
-    /// lookup decoded it to get here, and a compaction is writing the encoded
-    /// key it already holds. Both were building a second copy of it, on every
-    /// record, to drop it unread.
-    ///
-    /// The scan's merge is a third such caller and is deliberately **not**
-    /// converted. Removing its key copy measured worth nothing on the scan
-    /// itself (1.0032 over twenty paired runs) and cost `floor` 2.3% (0.977,
-    /// ahead in only 4 of 20) — `floor` positions a fresh merge per lookup,
-    /// so it feels changes to that loop that a long scan amortises away. The
-    /// allocation is real and wasted there; taking it out is not free, which
-    /// is not what either of us would have guessed.
-    async fn value_into(
-        &self,
-        block: &Block<'_>,
-        cursor: &roble_format::block::restart::DataCursor,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        let decoded = cursor.entry(block)?;
-        check_kind(decoded.key)?;
-        out.clear();
-        match decoded.value {
-            Value::InPlace(b) => {
-                out.reserve(b.len());
-                out.extend_from_slice(b);
-            }
-            Value::ValueHandle(h) => self.resolve_into(h, out).await?,
-            other => return Err(unreadable(&other)),
-        }
-        Ok(())
     }
 
     /// The same, into buffers the caller keeps.
@@ -750,14 +715,14 @@ async fn fetch<D: Disk>(
 /// dearer than forward for the reason §4 gives: within a block, stepping back
 /// rescans from a restart point, once an interval.
 ///
-/// Rebuilding the block from those bytes on every step — `self` to the `Rc`
-/// to the `Vec` to the data, and twice a record, once to move the cursor and
-/// once to read the value it landed on — looks like the thing to remove, and
-/// is not. Dropping the clone, keeping the parsed shape, and holding the
-/// block beside its bytes behind `unsafe` were each built and measured:
-/// together they are some 2 ns of a 28 ns step, and each one that grows this
-/// struct costs a reverse scan more than it saves. What the step is actually
-/// spending, and why that makes the loop the wrong place to look, is §8.
+/// A step rebuilds the block from those bytes once — `self` to the `Rc` to
+/// the `Vec` to the data — to move the cursor. The value it lands on is read
+/// straight out of the bytes ([`DataCursor::value_in`]), not through a
+/// second block. Dropping the clone, keeping the parsed shape, and holding
+/// the block beside its bytes behind `unsafe` were each built and measured
+/// on a laptop: together some 2 ns of a 28 ns step, and each one that grows
+/// this struct costs a reverse scan more than it saves. What a step spends
+/// on Linux, and what came out of it, is §8.
 pub struct TableIter<D: Disk> {
     table: Rc<OpenTable<D>>,
     /// What this iterator's block reads do with what they fetch.
@@ -890,11 +855,62 @@ impl<D: Disk> TableIter<D> {
         self.table.entry(&block, &self.cursor).await
     }
 
-    /// The value the cursor is on, into a buffer the caller keeps.
+    /// The value the cursor is on, alone, into a buffer the caller keeps,
+    /// with no key built.
+    ///
+    /// For callers that want an entry's value and already have its key: a
+    /// snapshot lookup decoded it to get here, and a compaction is writing
+    /// the encoded key it already holds. Both were building a second copy of
+    /// it, on every record, to drop it unread.
     pub async fn value_into(&self, out: &mut Vec<u8>) -> Result<()> {
-        let bytes = self.bytes.as_ref().expect("positioned").clone();
-        let block = bytes.block()?;
-        self.table.value_into(&block, &self.cursor, out).await
+        let key = roble_format::InternalKey::decode(self.key())?;
+        self.value_of_into(key, out).await
+    }
+
+    /// The same, for a caller that has decoded the key the cursor is on
+    /// already, as `key`: a scan's merge, which compared it to choose this
+    /// table.
+    ///
+    /// Read straight out of the block's bytes ([`DataCursor::value_in`]),
+    /// with no block made over them: the step made one to move the cursor,
+    /// and making it again a record to read the value is what this saves.
+    pub(crate) async fn value_of_into(
+        &self,
+        key: roble_format::InternalKey<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some(handle) = self.value_in_block(key, out)? {
+            self.table.resolve_into(handle, out).await?;
+        }
+        Ok(())
+    }
+
+    /// As much of [`TableIter::value_of_into`] as never waits: the value,
+    /// into `out`, when it is in the block. A value in a value block is a
+    /// read away, and what comes back for it instead is the handle to follow,
+    /// with `out` cleared.
+    ///
+    /// Apart so that the merge, which reads a value a record, makes no future
+    /// to read one that is right there.
+    #[inline]
+    pub(crate) fn value_in_block(
+        &self,
+        key: roble_format::InternalKey<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<&[u8]>> {
+        let bytes = self.bytes.as_ref().expect("positioned");
+        let value = self.cursor.value_in(bytes.bytes(), key)?;
+        check_kind(key)?;
+        out.clear();
+        match value {
+            Value::InPlace(b) => {
+                out.reserve(b.len());
+                out.extend_from_slice(b);
+                Ok(None)
+            }
+            Value::ValueHandle(h) => Ok(Some(h)),
+            other => Err(unreadable(&other)),
+        }
     }
 
     /// Loads block `at`, leaving the cursor unpositioned within it.
@@ -958,12 +974,8 @@ impl<D: Disk> TableIter<D> {
     /// Steps forward, crossing into the next block at the end of this one.
     #[allow(clippy::should_implement_trait)]
     pub async fn next(&mut self) -> Result<()> {
-        if self.cursor.is_valid() {
-            let bytes = self.bytes.clone().expect("positioned");
-            self.cursor.next(&bytes.block()?)?;
-            if self.cursor.is_valid() {
-                return Ok(());
-            }
+        if self.next_in_block()? {
+            return Ok(());
         }
         // Off the end of this block: the next entry is the next block's
         // first. A loop rather than one step, because a block with no entries
@@ -982,12 +994,8 @@ impl<D: Disk> TableIter<D> {
     /// Steps backward, crossing into the previous block at the start of this
     /// one.
     pub async fn prev(&mut self) -> Result<()> {
-        if self.cursor.is_valid() {
-            let bytes = self.bytes.clone().expect("positioned");
-            self.cursor.prev(&bytes.block()?)?;
-            if self.cursor.is_valid() {
-                return Ok(());
-            }
+        if self.prev_in_block()? {
+            return Ok(());
         }
         while self.at > 0 {
             self.load(self.at - 1).await?;
@@ -998,6 +1006,33 @@ impl<D: Disk> TableIter<D> {
             }
         }
         Ok(())
+    }
+
+    /// The part of [`TableIter::next`] that never waits: a step within the
+    /// block, and whether it found an entry there. When it did not, the
+    /// iterator is on none, and `next` goes on into the next block.
+    ///
+    /// Apart so that the merge, which steps a record at a time and crosses
+    /// a block once a block, makes no future for the steps in between.
+    #[inline]
+    pub(crate) fn next_in_block(&mut self) -> Result<bool> {
+        if !self.cursor.is_valid() {
+            return Ok(false);
+        }
+        let bytes = self.bytes.as_ref().expect("positioned");
+        self.cursor.next(&bytes.block()?)?;
+        Ok(self.cursor.is_valid())
+    }
+
+    /// The same for [`TableIter::prev`].
+    #[inline]
+    pub(crate) fn prev_in_block(&mut self) -> Result<bool> {
+        if !self.cursor.is_valid() {
+            return Ok(false);
+        }
+        let bytes = self.bytes.as_ref().expect("positioned");
+        self.cursor.prev(&bytes.block()?)?;
+        Ok(self.cursor.is_valid())
     }
 
     /// Positions on the first entry at or after `target`.

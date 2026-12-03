@@ -477,6 +477,7 @@ pub fn first_block_at_or_after(index: &[IndexEntry], target: &[u8]) -> Result<us
 /// Public for the engine's own seeks: a kind refused when a table is scanned
 /// and served when it is sought would be worse than either.
 #[doc(hidden)]
+#[inline]
 pub fn check_kind(key: crate::InternalKey<'_>) -> Result<()> {
     // MERGE first, and that order is the whole of why it is said twice.
     // `is_accepted` does not list MERGE, so the general refusal below catches

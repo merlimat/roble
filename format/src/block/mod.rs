@@ -186,6 +186,7 @@ impl<'a> Block<'a> {
     /// Splits a block's bytes into entries and restart array.
     ///
     /// `data` is the block without its five-byte trailer.
+    #[inline]
     pub fn new(data: &'a [u8]) -> Result<Self> {
         if data.len() < EMPTY_BLOCK_SIZE {
             return Error::truncated("block", EMPTY_BLOCK_SIZE, data.len());
@@ -243,6 +244,7 @@ impl<'a> Block<'a> {
     ///
     /// For [`restart::Cursor`], which reads restart offsets and jumps within
     /// the entries rather than walking them.
+    #[inline]
     pub(crate) fn parts(&self) -> (&'a [u8], &'a [u8], usize) {
         (
             &self.data[..self.restarts_at],
@@ -414,6 +416,7 @@ impl<'a> DataBlockIter<'a> {
     }
 }
 
+#[inline]
 pub(crate) fn decode_value<'a>(
     format: crate::TableFormat,
     key: InternalKey<'_>,
