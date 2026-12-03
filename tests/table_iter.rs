@@ -537,7 +537,8 @@ fn data_blocks(bytes: &[u8]) -> (Vec<roble_format::BlockHandle>, u64) {
 /// A scan going forward through a long table reads on, from early in it,
 /// through an open of the file the disk may read ahead of
 /// ([`Disk::reopen_sequential`]): one open, made once, through which every
-/// block from there to the last data block is read, each once and in order.
+/// block from there to the last data block is read, each once and in order,
+/// the first alone and the rest in windows.
 ///
 /// A seek back on the same iterator reads through the table's own open
 /// again, which nothing reads ahead of, until a walk forward is long again.
@@ -574,6 +575,20 @@ async fn a_long_forward_scan_reads_on_through_an_open_of_its_own() {
         reads[0].0 - start < 1 << 20,
         "the first read through it came {} bytes into the table",
         reads[0].0 - start
+    );
+    let block = handles
+        .iter()
+        .find(|h| h.offset == reads[0].0)
+        .expect("the first read through it starts at a block");
+    assert_eq!(
+        reads[0].1,
+        block.span_len(),
+        "the first read through it is its block alone"
+    );
+    assert!(
+        reads[1].1 > 2 * block.span_len(),
+        "the second read through it, of {} bytes, is a window",
+        reads[1].1
     );
     let mut reached = reads[0].0;
     for &(offset, len) in &reads {

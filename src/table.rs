@@ -393,6 +393,7 @@ impl<D: Disk> OpenTable<D> {
         }
         self.looked(Caching::Keep, crate::metrics::BLOCK_MISS);
 
+        let mut fresh = false;
         let disk = match sequential {
             Some(sequential) => {
                 // Asked for again on each miss while there is none: a disk
@@ -400,11 +401,18 @@ impl<D: Disk> OpenTable<D> {
                 // failed to make it may not fail again.
                 if sequential.is_none() {
                     *sequential = self.disk.reopen_sequential().await.map(Box::new);
+                    fresh = sequential.is_some();
                 }
                 sequential.as_deref().unwrap_or(&self.disk)
             }
             None => &self.disk,
         };
+        // The first read through an open just made is the block alone. The
+        // kernel reads ahead of a walk's first read a few times what it asked
+        // for, all in 4 KiB pages, and only the read-ahead after that comes in
+        // larger folios: a whole window first put up to four windows of every
+        // table a long scan went on into in 4 KiB pages (§8).
+        let ahead = if fresh { 0 } else { ahead };
         let (first, last) = self.window(at, ahead as u64, back);
         if first == last {
             let block = Rc::new(HeldBlock::new(
@@ -1151,12 +1159,13 @@ impl<D: Disk> TableIter<D> {
     /// scan that walked forward off the end of the table before it, carrying
     /// on from that table's iterator's [`Self::ahead_onward`].
     ///
-    /// So the first block is read as the next block of the walk would be,
-    /// with the window the walk had built up and through an open the kernel
-    /// reads ahead of ([`Self::sequential`]), rather than alone, as a seek's
-    /// is. A scan through a level's tables would otherwise start its
-    /// read-ahead over at each of them, a block at a time, and wait on the
-    /// device for every step of that.
+    /// So the walk reads on as it would within one table: through an open the
+    /// kernel reads ahead of ([`Self::sequential`]), and with the window it
+    /// had built up, rather than a block at a time, as a seek's does. Only
+    /// the first read through that open is the block alone
+    /// ([`OpenTable::block_at`]). A scan through a level's tables would
+    /// otherwise start its read-ahead over at each of them, a block at a
+    /// time, and wait on the device for every step of that.
     pub(crate) async fn first_onward(&mut self, ahead: usize) -> Result<()> {
         self.ahead = ahead;
         self.ahead_back = false;

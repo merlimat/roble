@@ -1061,9 +1061,10 @@ async fn a_lower_at_the_first_key_of_a_table_reads_nothing_of_that_table() {
 }
 
 /// A scan going forward through a level carries the read-ahead it built up
-/// in one table into the next: of each table after the first, the first block
-/// it reads comes with a whole window, through an open of the file the disk
-/// may read ahead of ([`Disk::reopen_sequential`]). The first table, which
+/// in one table into the next: each table after the first it reads from its
+/// first block through an open of the file the disk may read ahead of
+/// ([`Disk::reopen_sequential`]), that block alone and a whole window from
+/// the block after it. The first table, which
 /// the scan was sought into, starts from a block at a time, and reads through
 /// such an open only once it has walked a further window past its first
 /// whole one.
@@ -1123,11 +1124,8 @@ async fn a_scan_carries_its_read_ahead_from_table_to_table() {
     // The last table holds what was left over, which may be a window or less.
     for (i, &n) in tables[..tables.len() - 1].iter().enumerate() {
         let path = dir.join(roble_format::files::table_filename(n));
-        let first = env
-            .sim()
-            .read_sequentially(&path)
-            .first()
-            .map(|&(offset, _)| offset);
+        let reads = env.sim().read_sequentially(&path);
+        let first = reads.first().map(|&(offset, _)| offset);
         if i == 0 {
             assert!(
                 first.is_some_and(|f| f > 256 << 10),
@@ -1137,6 +1135,11 @@ async fn a_scan_carries_its_read_ahead_from_table_to_table() {
             assert!(
                 first.is_some_and(|f| f <= 256 << 10),
                 "table {i} read through its own open first at {first:?}, not from its first window"
+            );
+            let (block, window) = (reads[0], reads[1]);
+            assert!(
+                window.0 == block.0 + block.1 && window.1 > 2 * block.1,
+                "table {i} read {block:?} and then {window:?} through its own open"
             );
         }
     }
