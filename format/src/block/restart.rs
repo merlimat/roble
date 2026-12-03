@@ -593,28 +593,45 @@ impl Cursor {
         self.place(&parts, pos, true)
     }
 
+    /// Steps back onto the entry kept under the current one, when a rescan
+    /// kept one there ([`Behind`]), and says whether it did.
+    ///
+    /// The part of [`Cursor::prev`] that reads nothing of the block, since
+    /// the rescan kept all it needs. It is apart, and inlined, so that a
+    /// caller stepping back through an interval already rescanned builds no
+    /// [`Block`] and makes no call for each entry. Such a caller tries this
+    /// first, and calls `prev` with the block only when it says no.
+    #[inline]
+    pub fn prev_kept(&mut self) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let Some(behind) = self.behind.as_deref_mut() else {
+            return false;
+        };
+        if behind.entries.len() < 2 || behind.entries.last().is_none_or(|top| top.pos != self.pos) {
+            return false;
+        }
+        let gone = behind.entries.pop().expect("two or more kept");
+        behind.keys.truncate(gone.key_at);
+        let to = behind.entries.last().expect("one or more kept");
+        self.key.clear();
+        self.key.extend_from_slice(&behind.keys[to.key_at..]);
+        self.pos = to.pos;
+        self.end = to.end;
+        self.value = to.value.clone();
+        true
+    }
+
     /// Steps to the previous entry, becoming invalid before the first.
     ///
     /// Within an interval a rescan has decoded, the previous entry is the one
-    /// kept under this one ([`Behind`]). Otherwise this rescans from the
-    /// restart point before the current entry, because prefix compression
-    /// only runs forwards, and keeps what it decodes for the steps after.
+    /// kept under this one ([`Cursor::prev_kept`]). Otherwise this rescans
+    /// from the restart point before the current entry, because prefix
+    /// compression only runs forwards, and keeps what it decodes for the
+    /// steps after.
     pub fn prev(&mut self, block: &Block<'_>) -> Result<()> {
-        if !self.valid {
-            return Ok(());
-        }
-        if let Some(behind) = &mut self.behind
-            && behind.entries.len() > 1
-            && behind.entries.last().is_some_and(|top| top.pos == self.pos)
-        {
-            let gone = behind.entries.pop().expect("two or more kept");
-            behind.keys.truncate(gone.key_at);
-            let to = behind.entries.last().expect("one or more kept");
-            self.key.clear();
-            self.key.extend_from_slice(&behind.keys[to.key_at..]);
-            self.pos = to.pos;
-            self.end = to.end;
-            self.value = to.value.clone();
+        if !self.valid || self.prev_kept() {
             return Ok(());
         }
         let target = self.pos;
@@ -885,6 +902,13 @@ impl DataCursor {
     #[inline]
     pub fn prev(&mut self, block: &Block<'_>) -> Result<()> {
         self.inner.prev(block)
+    }
+
+    /// Steps backward onto a kept entry, without the block, if it can
+    /// ([`Cursor::prev_kept`]).
+    #[inline]
+    pub fn prev_kept(&mut self) -> bool {
+        self.inner.prev_kept()
     }
 
     /// Positions on the first entry at or after `target`.
