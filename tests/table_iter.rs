@@ -27,10 +27,10 @@
 
 use std::path::{Path, PathBuf};
 
-use roble::__private::OpenTable;
+use roble::__private::{COMPACTION_READAHEAD, Caching, OpenTable};
 use roble::sim::{SimEnv, SimFs};
-use roble::{Access, Caches, Disk, Fs, WriteBuf};
-use roble_format::block::Value;
+use roble::{Access, Caches, Disk, Fs, ReadBuf, WriteBuf};
+use roble_format::block::{Codec, Value};
 use roble_format::sst::{Table, TableWriter, WriterOptions};
 
 /// The fixtures roble accepts, as `format/tests/golden.rs` lists them.
@@ -335,6 +335,406 @@ async fn a_reverse_walk_on_a_cold_cache_reads_its_window_the_right_way_round() {
         backward.reverse();
         assert_eq!(backward, want, "{name}: reverse, cache cold");
     }
+}
+
+/// A table of `count` records with values of `len` bytes, its blocks written
+/// with `codec`.
+///
+/// Half of each value is a generator's and half is zeros, so that Snappy
+/// shrinks a block by enough to store it compressed rather than as it is.
+fn records(count: usize, len: usize, codec: Codec) -> Vec<u8> {
+    use roble_format::{InternalKey, Kind};
+
+    let mut w = TableWriter::new(WriterOptions::default().compression(codec)).expect("writer");
+    let mut value = vec![0u8; len];
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..count {
+        for b in &mut value[..len / 2] {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let key = format!("/oxia/{i:08}");
+        let key = InternalKey {
+            user_key: key.as_bytes(),
+            seq_num: i as u64 + 1,
+            kind: Kind::Set,
+            obsolete: false,
+        };
+        w.add(key, &value).expect("add");
+    }
+    w.finish().expect("finish")
+}
+
+/// Puts `bytes` into a simulated filesystem and opens it as a table over
+/// `caches`, which the caller can then look into.
+async fn open_over(
+    bytes: Vec<u8>,
+    caches: &Caches<SimFs>,
+) -> (SimEnv, std::rc::Rc<OpenTable<roble::sim::SimDisk>>) {
+    let env = SimEnv::new();
+    let fs: &SimFs = env.sim();
+    fs.mkdir_all(Path::new("/t")).await.expect("mkdir");
+    let path = PathBuf::from("/t/000001.sst");
+    let disk = fs.create(&path).await.expect("create");
+    let (result, _) = disk.write(WriteBuf::new(bytes), 0, ()).await;
+    result.expect("write");
+    disk.close().await.expect("close");
+    let disk = fs.open(&path, Access::ReadOnly).await.expect("open");
+    let table = OpenTable::open(1, disk, roble::__private::block_cache(caches, 0))
+        .await
+        .expect("open table");
+    (env, std::rc::Rc::new(table))
+}
+
+/// A compaction's walk reads a table in a few calls rather than one a block,
+/// each block's bytes once, and keeps none of them in the block cache.
+///
+/// The table is read on its own before the walk, so that `expected` and the
+/// layout come from the format crate rather than from the iterator under
+/// test. The reads the walk should make are worked out from that layout: the
+/// first block alone, and then, from each block not yet read, the blocks
+/// that sit together after it while they fit [`COMPACTION_READAHEAD`].
+///
+/// The first block is read alone on purpose. A merge positions every input
+/// on its first entry before it reads on in any, and an input that read its
+/// span there would hold it until the merge reached it, every input at once;
+/// so the bytes after `first` are pinned on their own, as one block's.
+///
+/// Uncompressed and Snappy, because a block is cut out of the span in two
+/// ways: one stored as it is is copied out, and a compressed one is
+/// decompressed into a buffer of its own.
+#[compio::test]
+async fn a_compaction_walk_reads_ahead_in_spans_and_caches_nothing() {
+    for codec in [Codec::None, Codec::Snappy] {
+        let bytes = records(40_000, 200, codec);
+        let want = expected(&bytes);
+        let handles: Vec<_> = Table::open(&bytes)
+            .expect("open")
+            .index_entries()
+            .expect("index")
+            .into_iter()
+            .map(|e| e.handle)
+            .collect();
+        let data: u64 = handles.iter().map(|h| h.span_len()).sum();
+        assert!(
+            data > 2 * COMPACTION_READAHEAD,
+            "{codec:?}: {data} bytes of blocks is too few to take more than one span"
+        );
+        let mut runs = 1;
+        let mut i = 1;
+        while i < handles.len() {
+            let mut span = handles[i].span_len();
+            while i + 1 < handles.len()
+                && handles[i].offset + handles[i].span_len() == handles[i + 1].offset
+                && span + handles[i + 1].span_len() <= COMPACTION_READAHEAD
+            {
+                i += 1;
+                span += handles[i].span_len();
+            }
+            runs += 1;
+            i += 1;
+        }
+
+        let caches: Caches<SimFs> = Caches::default();
+        let (env, table) = open_over(bytes, &caches).await;
+        let blocks = roble::__private::block_cache(&caches, 0);
+        let (ops, read) = (env.sim().ops(), env.sim().bytes_read());
+
+        let mut it = table.iter_with(Caching::Discard);
+        it.first().await.expect("first");
+        assert_eq!(
+            (env.sim().ops() - ops, env.sim().bytes_read() - read),
+            (1, handles[0].span_len()),
+            "{codec:?}: positioning should read the first block and no more"
+        );
+        let mut got = Vec::new();
+        while it.is_valid() {
+            let e = it.entry().await.expect("entry");
+            got.push((e.key, e.value));
+            it.next().await.expect("next");
+        }
+
+        assert!(
+            got == want,
+            "{codec:?}: the walk found {} entries against {}, the first different at {:?}",
+            got.len(),
+            want.len(),
+            got.iter().zip(&want).position(|(g, w)| g != w)
+        );
+        assert_eq!(
+            env.sim().bytes_read() - read,
+            data,
+            "{codec:?}: every block should be read once"
+        );
+        assert_eq!(
+            env.sim().ops() - ops,
+            runs,
+            "{codec:?}: {} blocks should take the first block's read and then runs of up \
+             to {COMPACTION_READAHEAD} bytes",
+            handles.len()
+        );
+        assert_eq!(
+            blocks.bytes_held(),
+            0,
+            "{codec:?}: a compaction's blocks belong in no cache"
+        );
+    }
+}
+
+/// A compaction only walks forward, but its iterator is an iterator all the
+/// same: a step back and a seek, from inside a span it read ahead, land
+/// where they would without one.
+#[compio::test]
+async fn a_compaction_iterator_steps_back_and_seeks_from_inside_a_span() {
+    let built = records(4_000, 200, Codec::None);
+    let mut tables = vec![("built".to_string(), built)];
+    for name in FIXTURES {
+        tables.push((
+            name.to_string(),
+            std::fs::read(sst_path(name)).expect("fixture"),
+        ));
+    }
+    for (name, bytes) in tables {
+        let want = expected(&bytes);
+        let (_env, table) = open_over(bytes, &Caches::default()).await;
+        let mut it = table.iter_with(Caching::Discard);
+
+        it.first().await.expect("first");
+        for (i, (key, _)) in want.iter().enumerate() {
+            assert_eq!(it.key(), &key[..], "{name}: walking forward, at {i}");
+            it.next().await.expect("next");
+            if it.is_valid() {
+                it.prev().await.expect("prev");
+                assert_eq!(it.key(), &key[..], "{name}: a step back, at {i}");
+                it.next().await.expect("next");
+            }
+        }
+        assert!(!it.is_valid(), "{name}: past the last entry");
+
+        for (i, (key, _)) in want.iter().enumerate().rev() {
+            it.seek_ge(key).await.expect("seek_ge");
+            assert_eq!(it.key(), &key[..], "{name}: a seek to entry {i}");
+        }
+    }
+}
+
+/// The data blocks of a table, in file order, and where the last one ends.
+fn data_blocks(bytes: &[u8]) -> (Vec<roble_format::BlockHandle>, u64) {
+    let handles: Vec<_> = Table::open(bytes)
+        .expect("open")
+        .index_entries()
+        .expect("index")
+        .into_iter()
+        .map(|e| e.handle)
+        .collect();
+    let last = handles.last().expect("a data block");
+    let end = last.offset + last.span_len();
+    (handles, end)
+}
+
+/// A scan going forward through a long table reads on, from early in it,
+/// through an open of the file the disk may read ahead of
+/// ([`Disk::reopen_sequential`]): one open, made once, through which every
+/// block from there to the last data block is read, each once and in order,
+/// the first alone and the rest in windows.
+///
+/// A seek back on the same iterator reads through the table's own open
+/// again, which nothing reads ahead of, until a walk forward is long again.
+/// The block cache holds less than half the table, so that the walk after
+/// the seek reads its blocks again rather than finding them all cached.
+#[compio::test]
+async fn a_long_forward_scan_reads_on_through_an_open_of_its_own() {
+    let bytes = records(80_000, 200, Codec::None);
+    let want = expected(&bytes);
+    let (handles, end) = data_blocks(&bytes);
+    let start = handles[0].offset;
+    assert!(end - start > 16 << 20, "a table of {} bytes", end - start);
+    let caches: Caches<SimFs> = Caches::new(16, 8 << 20);
+    let (env, table) = open_over(bytes, &caches).await;
+    let path = Path::new("/t/000001.sst");
+
+    let mut it = table.iter();
+    it.first().await.expect("first");
+    let mut walked = 0;
+    while it.is_valid() {
+        walked += 1;
+        it.next().await.expect("next");
+    }
+    assert_eq!(walked, 80_000);
+    assert_eq!(env.sim().reopened_sequential(path), 1, "opens made");
+
+    let reads = env.sim().read_sequentially(path);
+    assert!(
+        !reads.is_empty(),
+        "a scan through {} blocks read none through its own open",
+        handles.len()
+    );
+    assert!(
+        reads[0].0 - start < 1 << 20,
+        "the first read through it came {} bytes into the table",
+        reads[0].0 - start
+    );
+    let block = handles
+        .iter()
+        .find(|h| h.offset == reads[0].0)
+        .expect("the first read through it starts at a block");
+    assert_eq!(
+        reads[0].1,
+        block.span_len(),
+        "the first read through it is its block alone"
+    );
+    assert!(
+        reads[1].1 > 2 * block.span_len(),
+        "the second read through it, of {} bytes, is a window",
+        reads[1].1
+    );
+    let mut reached = reads[0].0;
+    for &(offset, len) in &reads {
+        assert_eq!(offset, reached, "a read of {len} bytes at {offset}");
+        reached = offset + len;
+    }
+    assert_eq!(reached, end, "the reads stopped short of the last block");
+
+    let before = env.sim().bytes_read();
+    it.seek_ge(&want[10_000].0).await.expect("seek_ge");
+    for _ in 0..1_000 {
+        assert!(it.is_valid());
+        it.next().await.expect("next");
+    }
+    assert!(
+        env.sim().bytes_read() > before,
+        "the walk after the seek found every block cached"
+    );
+    assert_eq!(
+        env.sim().read_sequentially(path),
+        reads,
+        "a short walk from a seek read through the scan's own open"
+    );
+    assert_eq!(env.sim().reopened_sequential(path), 1, "opens made");
+}
+
+/// What opens nothing more: a scan that stops within its first windows, as
+/// a short one does; a compaction's walk, which reads ahead in spans of its
+/// own; a scan going backwards; and a scan over blocks already cached, which
+/// reads no window at all.
+#[compio::test]
+async fn short_compaction_backward_and_cached_walks_open_nothing_more() {
+    let bytes = records(40_000, 200, Codec::None);
+    let want = expected(&bytes);
+    let caches: Caches<SimFs> = Caches::new(16, 64 << 20);
+    let (env, table) = open_over(bytes, &caches).await;
+    let path = Path::new("/t/000001.sst");
+
+    let mut it = table.iter();
+    it.seek_ge(&want[20_000].0).await.expect("seek_ge");
+    for _ in 0..1_000 {
+        it.next().await.expect("next");
+    }
+    assert!(it.is_valid());
+    assert_eq!(
+        env.sim().reopened_sequential(path),
+        0,
+        "a scan of a thousand records"
+    );
+
+    let walks: [(&str, Caching, bool); 3] = [
+        ("a compaction's walk", Caching::Discard, false),
+        ("a scan going backwards", Caching::Keep, true),
+        ("a scan over cached blocks", Caching::Keep, false),
+    ];
+    for (what, caching, back) in walks {
+        let mut it = table.iter_with(caching);
+        let mut walked = 0;
+        if back {
+            it.last().await.expect("last");
+        } else {
+            it.first().await.expect("first");
+        }
+        while it.is_valid() {
+            walked += 1;
+            if back {
+                it.prev().await.expect("prev");
+            } else {
+                it.next().await.expect("next");
+            }
+        }
+        assert_eq!(walked, 40_000, "{what}");
+        assert_eq!(env.sim().reopened_sequential(path), 0, "{what}");
+    }
+}
+
+/// A disk with only what the trait requires, so that the hints it leaves out
+/// take the trait's defaults: no advice, and no second open for a long walk.
+struct Plain(roble::sim::SimDisk);
+
+impl Disk for Plain {
+    type Class = ();
+
+    async fn len(&self) -> roble::Result<u64> {
+        self.0.len().await
+    }
+
+    async fn read(&self, buf: ReadBuf, offset: u64, class: ()) -> (roble::Result<()>, ReadBuf) {
+        self.0.read(buf, offset, class).await
+    }
+
+    async fn write(&self, buf: WriteBuf, offset: u64, class: ()) -> (roble::Result<()>, WriteBuf) {
+        self.0.write(buf, offset, class).await
+    }
+
+    async fn sync(&self, class: ()) -> roble::Result<()> {
+        self.0.sync(class).await
+    }
+
+    async fn set_len(&self, len: u64) -> roble::Result<()> {
+        self.0.set_len(len).await
+    }
+}
+
+/// A disk with no second open to give serves a long forward scan through the
+/// one it has, every block of it, and is told nothing it has no use for.
+#[compio::test]
+async fn a_disk_without_a_second_open_serves_a_long_scan_through_its_own() {
+    let bytes = records(40_000, 200, Codec::None);
+    let (handles, end) = data_blocks(&bytes);
+    let start = handles[0].offset;
+    let env = SimEnv::new();
+    let fs: &SimFs = env.sim();
+    fs.mkdir_all(Path::new("/t")).await.expect("mkdir");
+    let path = PathBuf::from("/t/000001.sst");
+    let disk = fs.create(&path).await.expect("create");
+    let (result, _) = disk.write(WriteBuf::new(bytes), 0, ()).await;
+    result.expect("write");
+    disk.close().await.expect("close");
+    let disk = Plain(fs.open(&path, Access::ReadOnly).await.expect("open"));
+    let table = std::rc::Rc::new(
+        OpenTable::open(
+            1,
+            disk,
+            roble::__private::block_cache(&Caches::<SimFs>::default(), 0),
+        )
+        .await
+        .expect("open table"),
+    );
+
+    let before = fs.bytes_read();
+    let mut it = table.iter();
+    it.first().await.expect("first");
+    let mut walked = 0;
+    while it.is_valid() {
+        walked += 1;
+        it.next().await.expect("next");
+    }
+    assert_eq!(walked, 40_000);
+    assert_eq!(
+        fs.bytes_read() - before,
+        end - start,
+        "the walk's bytes against its blocks'"
+    );
+    assert_eq!(fs.reopened_sequential(&path), 0);
+    assert!(!fs.advised_random(&path));
 }
 
 /// The value alone, as a compaction and a snapshot lookup read it, is the

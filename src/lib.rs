@@ -160,7 +160,7 @@ pub mod __private {
     pub use crate::env::read_all;
     pub use crate::memtable::Memtable;
     pub use crate::pick::{L0_COMPACTION_THRESHOLD, L0_STOP_WRITES_THRESHOLD, LBASE_MAX_BYTES};
-    pub use crate::table::OpenTable;
+    pub use crate::table::{COMPACTION_READAHEAD, Caching, OpenTable};
 
     /// One store's view of `caches`' block cache, for a test that opens an
     /// [`OpenTable`] on its own.

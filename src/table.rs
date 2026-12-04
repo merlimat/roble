@@ -160,6 +160,11 @@ impl<D: Disk> OpenTable<D> {
         metrics: Option<Rc<crate::metrics::Metrics>>,
         readers: Option<Rc<crate::obsolete::Readers>>,
     ) -> Result<Self> {
+        // Before the first read, so that nothing is read ahead of any of
+        // them: a table is read a block here and a block there, and the reads
+        // that want more than one block ask for them in the same call
+        // (`Disk::advise_random`).
+        disk.advise_random();
         let size = disk.len().await?;
         let tail = read_tail(&disk, FOOTER_LEN.min(size as usize), Default::default()).await?;
         if let Some(m) = &metrics {
@@ -362,29 +367,122 @@ impl<D: Disk> OpenTable<D> {
     /// reads that follow look anyway. So nothing downstream changes, and a
     /// window that turns out to be wasted costs the cache a few blocks it
     /// would have held soon enough.
+    ///
+    /// With `sequential`, a window that has to be read is read through the
+    /// open of the file it holds rather than the table's own, made there
+    /// first if it holds none yet: a long forward scan's, which the kernel
+    /// reads ahead of ([`Disk::reopen_sequential`]), so that the next window
+    /// is on its way while the scan walks this one. Made on a miss alone, so
+    /// a scan over blocks the cache holds opens nothing.
+    ///
+    /// A read's path only. A compaction reads each block once and never comes
+    /// back, so filling the cache for it would spend the budget on blocks
+    /// nobody asks for twice (`Caching`); it reads ahead through
+    /// [`Self::block_once`] instead.
     async fn block_at(
         &self,
         at: usize,
         ahead: usize,
         back: bool,
-        caching: Caching,
+        sequential: Option<&mut Option<Box<D>>>,
     ) -> Result<Rc<HeldBlock>> {
         let handle = self.index[at].handle;
         if let Some(held) = self.blocks.get(self.file_num, handle.offset) {
-            self.looked(caching, crate::metrics::BLOCK_HIT);
+            self.looked(Caching::Keep, crate::metrics::BLOCK_HIT);
             return Ok(held);
         }
-        self.looked(caching, crate::metrics::BLOCK_MISS);
+        self.looked(Caching::Keep, crate::metrics::BLOCK_MISS);
 
-        // A compaction reads each block once and never comes back, so filling
-        // the cache for it would spend the budget on blocks nobody asks for
-        // twice (`Caching`).
-        let (first, last) = match caching {
-            Caching::Keep => self.window(at, ahead as u64, back),
-            Caching::Discard => (at, at),
+        let mut fresh = false;
+        let disk = match sequential {
+            Some(sequential) => {
+                // Asked for again on each miss while there is none: a disk
+                // that has no such open says so at no cost, and one that
+                // failed to make it may not fail again.
+                if sequential.is_none() {
+                    *sequential = self.disk.reopen_sequential().await.map(Box::new);
+                    fresh = sequential.is_some();
+                }
+                sequential.as_deref().unwrap_or(&self.disk)
+            }
+            None => &self.disk,
         };
+        // The first read through an open just made is the block alone. The
+        // kernel reads ahead of a walk's first read a few times what it asked
+        // for, all in 4 KiB pages, and only the read-ahead after that comes in
+        // larger folios: a whole window first put up to four windows of every
+        // table a long scan went on into in 4 KiB pages (§8).
+        let ahead = if fresh { 0 } else { ahead };
+        let (first, last) = self.window(at, ahead as u64, back);
         if first == last {
             let block = Rc::new(HeldBlock::new(
+                fetch(disk, self.metrics.as_deref(), handle, self.footer.checksum).await?,
+            ));
+            self.blocks
+                .hold(self.file_num, handle.offset, Rc::clone(&block));
+            return Ok(block);
+        }
+
+        let raw = self.read_run(first, last, disk).await?;
+        let from = self.index[first].handle.offset;
+        let mut wanted = None;
+        for i in first..=last {
+            let block = self.cut(&raw, from, i)?;
+            if i == at {
+                wanted = Some(Rc::clone(&block));
+            }
+            self.blocks
+                .hold(self.file_num, self.index[i].handle.offset, block);
+        }
+        Ok(wanted.expect("the block the window was asked for"))
+    }
+
+    /// The block at index position `at` for a walk that reads every block
+    /// once and never comes back, which is a compaction's
+    /// ([`Caching::Discard`]).
+    ///
+    /// Out of `span` when the last read brought it in, and otherwise from the
+    /// block cache if it happens to be there. If it is not, a walk going
+    /// forward reads it with the blocks after it, up to
+    /// [`COMPACTION_READAHEAD`], and keeps them in `span` for the steps that
+    /// follow. That is the only read-ahead a compaction gets: a table is
+    /// opened with the kernel's turned off ([`Disk::advise_random`]), so
+    /// without it every block would be a read of its own and a wait on the
+    /// device. The span is let go with its last block, so a walk holds one
+    /// only while it is in the middle of it.
+    ///
+    /// The first block, a seek and a step back read one block, as a
+    /// compaction always used to. A merge positions every input on its first
+    /// entry before it reads on in any (`crate::compact`), and a span read
+    /// there would be held by every input at once, from then until the merge
+    /// reached it.
+    async fn block_once(
+        &self,
+        at: usize,
+        forward: bool,
+        span: &mut Option<Box<Span>>,
+    ) -> Result<Rc<HeldBlock>> {
+        if let Some(s) = span.as_deref()
+            && (s.first..=s.last).contains(&at)
+        {
+            let block = self.cut(&s.raw, s.offset, at)?;
+            if at == s.last {
+                *span = None;
+            }
+            return Ok(block);
+        }
+        *span = None;
+        let handle = self.index[at].handle;
+        if let Some(held) = self.blocks.get(self.file_num, handle.offset) {
+            return Ok(held);
+        }
+        let (first, last) = if forward {
+            self.window(at, COMPACTION_READAHEAD, false)
+        } else {
+            (at, at)
+        };
+        if first == last {
+            return Ok(Rc::new(HeldBlock::new(
                 fetch(
                     &self.disk,
                     self.metrics.as_deref(),
@@ -392,20 +490,32 @@ impl<D: Disk> OpenTable<D> {
                     self.footer.checksum,
                 )
                 .await?,
-            ));
-            if caching == Caching::Keep {
-                self.blocks
-                    .hold(self.file_num, handle.offset, Rc::clone(&block));
-            }
-            return Ok(block);
+            )));
         }
+        let raw = self.read_run(first, last, &self.disk).await?;
+        let block = self.cut(&raw, handle.offset, at)?;
+        *span = Some(Box::new(Span {
+            first,
+            last,
+            offset: handle.offset,
+            raw,
+        }));
+        Ok(block)
+    }
 
+    /// Reads the data blocks at index positions `first..=last` in one call,
+    /// through `disk`: the table's own open of its file, or a long scan's
+    /// ([`Disk::reopen_sequential`]).
+    ///
+    /// They sit together in the file ([`Self::window`] picks them so), and
+    /// the read covers them and nothing else.
+    async fn read_run(&self, first: usize, last: usize, disk: &D) -> Result<Vec<u8>> {
         let from = self.index[first].handle;
         let end = self.index[last].handle;
         let span = end.offset + end.span_len() - from.offset;
         let timer = self.metrics.as_ref().and_then(|m| m.read_duration.start());
         let raw = read_exact(
-            &self.disk,
+            disk,
             from.offset,
             usize::try_from(span)
                 .map_err(|_| Error::Corrupt(format!("a read of {span} bytes is too large")))?,
@@ -416,23 +526,21 @@ impl<D: Disk> OpenTable<D> {
         if let Some(m) = &self.metrics {
             m.read.add(raw.len());
         }
-        let mut wanted = None;
-        for i in first..=last {
-            let h = self.index[i].handle;
-            let start = usize::try_from(h.offset - from.offset).expect("inside the window");
-            let stop = start + usize::try_from(h.span_len()).expect("a block that was read");
-            let block = Rc::new(HeldBlock::new(
-                match decode_fetched(&raw[start..stop], h.offset, self.footer.checksum)? {
-                    Decoded::Borrowed(b) => b.to_vec(),
-                    Decoded::Owned(v) => v,
-                },
-            ));
-            if i == at {
-                wanted = Some(Rc::clone(&block));
-            }
-            self.blocks.hold(self.file_num, h.offset, block);
-        }
-        Ok(wanted.expect("the block the window was asked for"))
+        Ok(raw)
+    }
+
+    /// The data block at index position `i`, decoded out of `raw`: the bytes
+    /// of a run [`Self::read_run`] read from file offset `from`.
+    fn cut(&self, raw: &[u8], from: u64, i: usize) -> Result<Rc<HeldBlock>> {
+        let h = self.index[i].handle;
+        let start = usize::try_from(h.offset - from).expect("inside the window");
+        let stop = start + usize::try_from(h.span_len()).expect("a block that was read");
+        Ok(Rc::new(HeldBlock::new(
+            match decode_fetched(&raw[start..stop], h.offset, self.footer.checksum)? {
+                Decoded::Borrowed(b) => b.to_vec(),
+                Decoded::Owned(v) => v,
+            },
+        )))
     }
 
     async fn block(&self, handle: BlockHandle, caching: Caching) -> Result<Rc<HeldBlock>> {
@@ -740,8 +848,29 @@ pub struct TableIter<D: Disk> {
     /// two blocks would pay for a window it never reads. Only a crossing that
     /// follows a crossing in the same direction says the rest of the table is
     /// wanted, and says which end of it.
+    ///
+    /// Past [`READAHEAD_MAX`] it counts on, by the bytes of each block it
+    /// crosses, to [`SEQUENTIAL_AFTER`] more: windows stay at the ceiling,
+    /// and a scan going forward that has walked that far reads the rest of
+    /// the table through [`Self::sequential`].
     ahead: usize,
     ahead_back: bool,
+    /// A second open of the table's file, which the kernel reads ahead of
+    /// ([`Disk::reopen_sequential`]), made when a scan going forward that has
+    /// walked [`SEQUENTIAL_AFTER`] at full windows next has a block to read
+    /// ([`OpenTable::block_at`]). The walk reads through it while it goes
+    /// on; after a seek or a step back, reads go through the table's own
+    /// open, which nothing reads ahead of, until a walk forward is that long
+    /// again.
+    ///
+    /// Boxed, as `span` is, and only once it is made.
+    sequential: Option<Box<D>>,
+    /// What a compaction's last read brought in past the block it was for,
+    /// held here rather than in the block cache ([`OpenTable::block_once`]).
+    ///
+    /// Boxed, and only while it holds one: a read's iterator never does, and
+    /// every level of a scan holds an iterator.
+    span: Option<Box<Span>>,
 }
 
 /// What a scan's second block crossing reads ahead, and where it stops
@@ -752,6 +881,39 @@ pub struct TableIter<D: Disk> {
 /// `roble_format`'s writer aims at.
 const READAHEAD_FIRST: usize = 64 * 1024;
 const READAHEAD_MAX: usize = 256 * 1024;
+
+/// How far a scan walks forward at full windows before it reads the rest of
+/// a table through an open the kernel reads ahead of
+/// ([`TableIter::sequential`]).
+///
+/// A window past the first full one is further than a short scan walks:
+/// reading ahead from the first full window on read nearly twice a short
+/// scan's device bytes (§8). How far ahead the kernel then reads is the
+/// disk's to say: its `read_ahead_kb`, doubled by the sequential advice.
+const SEQUENTIAL_AFTER: usize = READAHEAD_MAX;
+
+/// What a compaction reads in one call: its next blocks, while they sit
+/// together in the file and fit this.
+///
+/// RocksDB's `compaction_readahead_size`, at its default. A compaction holds
+/// one such span for each input it is in the middle of, on top of the output
+/// it is writing.
+pub const COMPACTION_READAHEAD: u64 = 2 << 20;
+
+/// Data blocks a compaction read in one call, kept as they were read until
+/// it has stepped through them ([`OpenTable::block_once`]).
+///
+/// Cut out a block at a time as the walk reaches each, rather than decoded
+/// up front: below L0 a block is compressed, and the decoded run would be
+/// held beside the bytes it came from.
+struct Span {
+    /// The index positions of its first and last blocks.
+    first: usize,
+    last: usize,
+    /// The file offset its bytes start at.
+    offset: u64,
+    raw: Vec<u8>,
+}
 
 impl<D: Disk> OpenTable<D> {
     /// An iterator over this table, positioned nowhere.
@@ -791,6 +953,8 @@ impl<D: Disk> OpenTable<D> {
             bytes: None,
             ahead: 0,
             ahead_back: false,
+            span: None,
+            sequential: None,
         }
     }
 
@@ -804,6 +968,8 @@ impl<D: Disk> OpenTable<D> {
             bytes: None,
             ahead: 0,
             ahead_back: false,
+            span: None,
+            sequential: None,
         }
     }
 }
@@ -920,20 +1086,45 @@ impl<D: Disk> TableIter<D> {
         let back = match self.bytes {
             Some(_) if at == self.at + 1 => Some(false),
             Some(_) if at + 1 == self.at => Some(true),
+            // Nothing loaded yet, but a walk carrying on from the table
+            // before ([`Self::first_onward`]).
+            None if self.ahead > 0 => Some(false),
             _ => None,
         };
+        if self.caching == Caching::Discard {
+            self.bytes = Some(
+                self.table
+                    .block_once(at, back == Some(false), &mut self.span)
+                    .await?,
+            );
+            self.at = at;
+            return Ok(());
+        }
         let ahead = match back {
             Some(b) if b == self.ahead_back => self.ahead,
             _ => 0,
         };
+        // A walk this long forward reads the rest of the table through an
+        // open of its own.
+        let long = back == Some(false) && ahead >= READAHEAD_MAX + SEQUENTIAL_AFTER;
         self.bytes = Some(
             self.table
-                .block_at(at, ahead, back == Some(true), self.caching)
+                .block_at(
+                    at,
+                    ahead.min(READAHEAD_MAX),
+                    back == Some(true),
+                    long.then_some(&mut self.sequential),
+                )
                 .await?,
         );
         match back {
             Some(b) => {
-                self.ahead = (ahead.max(READAHEAD_FIRST / 2) * 2).min(READAHEAD_MAX);
+                self.ahead = if ahead >= READAHEAD_MAX {
+                    (ahead + self.table.index[at].handle.span_len() as usize)
+                        .min(READAHEAD_MAX + SEQUENTIAL_AFTER)
+                } else {
+                    (ahead.max(READAHEAD_FIRST / 2) * 2).min(READAHEAD_MAX)
+                };
                 self.ahead_back = b;
             }
             None => self.ahead = 0,
@@ -955,6 +1146,30 @@ impl<D: Disk> TableIter<D> {
             self.next().await?;
         }
         Ok(())
+    }
+
+    /// What this iterator reads ahead walking forward, for the iterator of
+    /// the next table to carry on from ([`Self::first_onward`]); nothing if
+    /// its last step was back.
+    pub(crate) fn ahead_onward(&self) -> usize {
+        if self.ahead_back { 0 } else { self.ahead }
+    }
+
+    /// Positions on the table's first entry, as [`Self::first`] does, for a
+    /// scan that walked forward off the end of the table before it, carrying
+    /// on from that table's iterator's [`Self::ahead_onward`].
+    ///
+    /// So the walk reads on as it would within one table: through an open the
+    /// kernel reads ahead of ([`Self::sequential`]), and with the window it
+    /// had built up, rather than a block at a time, as a seek's does. Only
+    /// the first read through that open is the block alone
+    /// ([`OpenTable::block_at`]). A scan through a level's tables would
+    /// otherwise start its read-ahead over at each of them, a block at a
+    /// time, and wait on the device for every step of that.
+    pub(crate) async fn first_onward(&mut self, ahead: usize) -> Result<()> {
+        self.ahead = ahead;
+        self.ahead_back = false;
+        self.first().await
     }
 
     /// Positions on the table's last entry.

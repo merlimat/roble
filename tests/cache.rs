@@ -321,6 +321,74 @@ async fn two_stores_blocks_do_not_collide_either() {
     );
 }
 
+/// A store tells the disk that a table will be read at random, and tells it
+/// of nothing else: a log and the MANIFEST are read whole, from the start,
+/// and written to besides (DESIGN.md §8).
+///
+/// The scan at the end opens every table of the version to read, the one
+/// the store flushed itself among them, which it wrote through a disk it
+/// created and so advised only when it opened the table again to read it.
+/// Compactions are left off, so that the version the scan read is the one
+/// asked about afterwards.
+///
+/// The files asked about are the fixture's as well as those left at the
+/// end. The log and the MANIFEST the open read are the fixture's, and by the
+/// end the store has written a MANIFEST of its own and retired the log.
+#[compio::test]
+async fn tables_and_nothing_else_are_advised_random() {
+    let (env, dir, _) = load("db-reads").await;
+    let mut names: Vec<_> = env.sim().list(&dir).await.expect("list");
+    let db = roble::open_with(
+        &env,
+        &dir,
+        Options::new().disable_automatic_compactions(true),
+    )
+    .await
+    .expect("open");
+    db.put(b"z9", b"written here").await.expect("put");
+    let flushed = db.flush().await.expect("flush").expect("a table");
+
+    let mut scan = db.range(..).expect("scan");
+    scan.first().await.expect("first");
+    while scan.is_valid() {
+        scan.next().await.expect("next");
+    }
+
+    let live: Vec<u64> = db
+        .versions()
+        .version
+        .levels()
+        .flat_map(|(_, tables)| tables.iter().map(|t| t.file_num))
+        .collect();
+    assert!(
+        live.contains(&flushed),
+        "the flushed table is in the version"
+    );
+    for n in live {
+        let path = dir.join(roble_format::files::table_filename(n));
+        assert!(
+            env.sim().advised_random(&path),
+            "{} was read without the advice",
+            path.display()
+        );
+    }
+    names.extend(env.sim().list(&dir).await.expect("list"));
+    let mut others = 0;
+    for entry in names {
+        let path = dir.join(&entry.name);
+        if path.extension().is_some_and(|e| e == "sst") {
+            continue;
+        }
+        others += 1;
+        assert!(
+            !env.sim().advised_random(&path),
+            "{} is no table and was advised",
+            path.display()
+        );
+    }
+    assert!(others >= 4, "two logs and two MANIFESTs at least: {others}");
+}
+
 /// Forgetting an entry gives its room back.
 ///
 /// `remove` has to return the cost along with the key. A cache told about

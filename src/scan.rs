@@ -343,10 +343,24 @@ impl<D: Disk> Level<D> {
         let Some(dir) = self.deferred.take() else {
             return Ok(());
         };
+        // What the table before read ahead, if the level is walking on from
+        // it: a level sought to this table may have been anywhere before,
+        // and starts it as a seek does. Taken before `load` lets that table's
+        // iterator go.
+        let ahead = match &self.iter {
+            Some(it)
+                if dir == Dir::Forward
+                    && self.at > 0
+                    && it.table().file_num == self.metas()[self.at - 1].file_num =>
+            {
+                it.ahead_onward()
+            }
+            _ => 0,
+        };
         self.load(self.at).await?;
         match dir {
             Dir::Forward => {
-                self.iter().first().await?;
+                self.iter().first_onward(ahead).await?;
                 self.onward();
             }
             Dir::Reverse => {

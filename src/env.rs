@@ -257,6 +257,41 @@ pub trait Disk: Sized + 'static {
         class: Self::Class,
     ) -> impl Future<Output = (Result<()>, WriteBuf)>;
 
+    /// Says that the file will be read a block at a time, wherever a lookup
+    /// lands, so that the disk should read no more than each read asks for.
+    ///
+    /// What every table is told when it is opened to be read (§8). Left to
+    /// itself, a kernel reads ahead of a read it takes to be one of a run,
+    /// and a lookup past memory is not one: what comes in after the block it
+    /// wanted is read for nothing and takes the place of pages the lookups
+    /// after it would have found. The reads that do want the blocks after one
+    /// — a scan's and a compaction's — ask for them in the same call. RocksDB
+    /// tells its tables the same (`advise_random_on_open`), and Pebble opens
+    /// its tables with `vfs.RandomReadsOption`.
+    ///
+    /// A hint, which a disk is free to ignore, and so it cannot fail. The
+    /// default ignores it.
+    fn advise_random(&self) {}
+
+    /// Opens the file again for a walk from here to its end, which the disk
+    /// may read ahead of; or `None` if it has no such open.
+    ///
+    /// What a long forward scan reads the rest of a table through (§8). The
+    /// open a table is read through is advised random
+    /// ([`Disk::advise_random`]), so nothing reads ahead of a scan through
+    /// it, and each of its windows would otherwise be a wait on the device.
+    /// A second open of the same file, advised sequential, gets the kernel's
+    /// own read-ahead back for that walk alone, and the reads made through
+    /// the first see nothing of it. Pebble does the same once its own
+    /// read-ahead stops growing (`switchToOSReadahead`).
+    ///
+    /// A hint, like [`Disk::advise_random`]: a disk is free to have no such
+    /// open, and failing to make one is not an error, since the walk can go
+    /// on through this one. The default has none.
+    fn reopen_sequential(&self) -> impl Future<Output = Option<Self>> {
+        async { None }
+    }
+
     /// Makes every finished write durable, and the file's length.
     fn sync(&self, class: Self::Class) -> impl Future<Output = Result<()>>;
 

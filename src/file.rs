@@ -238,6 +238,17 @@ impl Disk for FileDisk {
         }
     }
 
+    fn advise_random(&self) {
+        advise_random(&self.file);
+    }
+
+    // Elsewhere a table is not advised random, so the kernel reads ahead of
+    // a scan through the open it has, and the default's `None` is right.
+    #[cfg(target_os = "linux")]
+    async fn reopen_sequential(&self) -> Option<FileDisk> {
+        reopen_sequential(&self.file).map(|file| FileDisk { file })
+    }
+
     async fn sync(&self, _class: ()) -> Result<()> {
         Ok(self.file.sync_all().await?)
     }
@@ -249,6 +260,65 @@ impl Disk for FileDisk {
     async fn close(self) -> Result<()> {
         Ok(self.file.close().await?)
     }
+}
+
+/// Turns the kernel's read-ahead off for this open of `file`
+/// ([`Disk::advise_random`]).
+///
+/// `POSIX_FADV_RANDOM`, over the whole file, as RocksDB and Pebble advise
+/// their tables. It holds for this open file description and no other, so it
+/// reaches every read made through the disk and none made through another
+/// open of the same file.
+///
+/// What it returns is not looked at. It is the error number itself rather
+/// than -1 and `errno`, and the only ones it has are a descriptor that is
+/// not open, a pipe, and advice it does not know, none of which an open
+/// table's file is. If it did fail, the file would be read as it was before
+/// the advice existed, which is no reason to refuse to open a table.
+#[cfg(target_os = "linux")]
+fn advise_random(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for the duration of the call, which
+    // takes nothing else but integers.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+    }
+}
+
+/// Elsewhere the kernel is left to read ahead as it likes.
+#[cfg(not(target_os = "linux"))]
+fn advise_random(_file: &File) {}
+
+/// Opens the file `file` is open on again, advised `POSIX_FADV_SEQUENTIAL`,
+/// for a walk to its end that the kernel reads ahead of
+/// ([`Disk::reopen_sequential`]).
+///
+/// A new open file description, not a duplicate of the descriptor: advice
+/// holds for one description, so this one's leaves `file` advised random,
+/// and the kernel keeps the read-ahead state of each apart.
+///
+/// Through `/proc/self/fd`, which reaches the file the descriptor is open on
+/// rather than whatever its name leads to now. A writer in another process
+/// may have retired the table since it was opened (DESIGN.md §6, "Reading
+/// beside a writer"), and the file without a name is still the one to read.
+///
+/// `None` when the open fails — no `/proc`, or no descriptors left — and the
+/// walk goes on through `file`. The advice's result is not looked at, for
+/// the reasons [`advise_random`]'s is not.
+#[cfg(target_os = "linux")]
+fn reopen_sequential(file: &File) -> Option<File> {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    let again = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    // SAFETY: as in `advise_random`.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::posix_fadvise(again.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    }
+    // SAFETY: the descriptor was opened just above, and `into_raw_fd` gives
+    // up the only other owner it had.
+    #[allow(unsafe_code)]
+    Some(unsafe { File::from_raw_fd(again.into_raw_fd()) })
 }
 
 /// Opens a file, creating it when the open is for writing.
