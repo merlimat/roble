@@ -32,7 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-STANDARD = HERE / "2026-11-30-standard-062389c"
+STANDARD = HERE / "2026-12-03-standard-31ee0f7"
 PEBBLE = HERE / "2026-11-16-pebble-71cd740"
 SINGLE = HERE / "2026-11-13-single-shard"
 
@@ -113,7 +113,8 @@ def standard(md):
     engines = ["roble", "RocksDB", "encina"]
     by = {(r["scenario"], r["phase"], NAMES[r["engine"]]): r for r in data}
     md.append("## The standard run\n")
-    md.append("`bench/run.sh` on a Linux VM at main `062389c` (v0.2.0), 30 November 2026: every engine held to "
+    md.append("`bench/run.sh` on a Linux VM at `31ee0f7`, main `8c3dc1c` with "
+              "[#262](https://github.com/merlimat/roble/pull/262), 3 December 2026: every engine held to "
               "one CPU and 512 MiB (page cache included), the WAL off as Oxia runs it, over a store that "
               "fits the 256 MiB block cache (1,400,000 records) and one that does not fit in memory at all "
               "(6,000,000). Each cell is the median of three runs, taken with the VM's file indexer off. "

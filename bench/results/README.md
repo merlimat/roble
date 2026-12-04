@@ -6,55 +6,55 @@ What `roble-bench` measured, kept with the data it was drawn from. How the runs 
 
 ## The standard run
 
-`bench/run.sh` on a Linux VM at main `062389c` (v0.2.0), 30 November 2026: every engine held to one CPU and 512 MiB (page cache included), the WAL off as Oxia runs it, over a store that fits the 256 MiB block cache (1,400,000 records) and one that does not fit in memory at all (6,000,000). Each cell is the median of three runs, taken with the VM's file indexer off. encina has no reverse scan and no checkpoint. Data: [`standard.csv`](2026-11-30-standard-062389c/standard.csv).
+`bench/run.sh` on a Linux VM at `31ee0f7`, main `8c3dc1c` with [#262](https://github.com/merlimat/roble/pull/262), 3 December 2026: every engine held to one CPU and 512 MiB (page cache included), the WAL off as Oxia runs it, over a store that fits the 256 MiB block cache (1,400,000 records) and one that does not fit in memory at all (6,000,000). Each cell is the median of three runs, taken with the VM's file indexer off. encina has no reverse scan and no checkpoint. Data: [`standard.csv`](2026-12-03-standard-31ee0f7/standard.csv).
 
-![In cache, phases](2026-11-30-standard-062389c/in-cache-phases.svg)
+![In cache, phases](2026-12-03-standard-31ee0f7/in-cache-phases.svg)
 
-![In cache, ycsb](2026-11-30-standard-062389c/in-cache-ycsb.svg)
+![In cache, ycsb](2026-12-03-standard-31ee0f7/in-cache-ycsb.svg)
 
 <details><summary>In cache: every number</summary>
 
 | phase | roble | RocksDB | encina |
 |---|---:|---:|---:|
-| load | 1.41M | 1.22M | 1.76M |
-| scan | 11.14M · p50 0.1 µs | 12.81M · p50 0.1 µs | 28.98M · p50 0 µs |
-| scan-rev | 9.82M · p50 0.1 µs | 8.12M · p50 0.1 µs | — |
-| get | 1.09M · p50 0.7 µs | 732.4k · p50 1.2 µs | 1.78M · p50 0.4 µs |
-| floor | 677.4k · p50 1.2 µs | 316.2k · p50 2.9 µs | 1.87M · p50 0.4 µs |
-| scan-short | 71.2k · p50 4 µs | 80.1k · p50 4.2 µs | 224.1k · p50 1.2 µs |
-| checkpoint | 181 · p50 5505 µs | 147 · p50 6750.2 µs | — |
-| ycsb-A | 630.3k · p50 0.8 µs | 577.3k · p50 0.9 µs | 3.0k · p50 237.6 µs |
-| ycsb-B | 877.5k · p50 0.8 µs | 694.9k · p50 0.9 µs | 29.2k · p50 1.1 µs |
-| ycsb-C | 1.08M · p50 0.8 µs | 733.5k · p50 1.2 µs | 1.77M · p50 0.5 µs |
-| ycsb-D | 1.15M · p50 0.5 µs | 969.2k · p50 0.5 µs | 61.8k · p50 0.6 µs |
-| ycsb-E | 73.9k · p50 4.1 µs | 75.6k · p50 5 µs | 48.3k · p50 2 µs |
-| ycsb-F | 540.0k · p50 1.2 µs | 453.2k · p50 1.4 µs | 2.9k · p50 239.6 µs |
-| peak RSS, MiB | 219 | 224 | 221 |
+| load | 1.73M | 1.45M | 2.16M |
+| scan | 26.05M · p50 0 µs | 14.83M · p50 0.1 µs | 36.15M · p50 0 µs |
+| scan-rev | 22.19M · p50 0 µs | 9.54M · p50 0.1 µs | — |
+| get | 1.50M · p50 0.5 µs | 1.05M · p50 0.8 µs | 2.31M · p50 0.3 µs |
+| floor | 951.2k · p50 0.9 µs | 389.5k · p50 2.3 µs | 2.50M · p50 0.3 µs |
+| scan-short | 166.8k · p50 1.9 µs | 90.5k · p50 3.6 µs | 290.6k · p50 0.9 µs |
+| checkpoint | 216 · p50 4587.5 µs | 188 · p50 5275.6 µs | — |
+| ycsb-A | 875.1k · p50 0.6 µs | 837.7k · p50 0.7 µs | 3.5k · p50 219.1 µs |
+| ycsb-B | 1.34M · p50 0.5 µs | 1.13M · p50 0.5 µs | 38.0k · p50 0.6 µs |
+| ycsb-C | 1.57M · p50 0.6 µs | 1.06M · p50 0.8 µs | 2.39M · p50 0.4 µs |
+| ycsb-D | 1.50M · p50 0.4 µs | 1.39M · p50 0.4 µs | 77.9k · p50 0.4 µs |
+| ycsb-E | 158.9k · p50 2.1 µs | 94.6k · p50 3.7 µs | 60.9k · p50 1.5 µs |
+| ycsb-F | 726.0k · p50 0.9 µs | 598.7k · p50 1 µs | 3.6k · p50 208.9 µs |
+| peak RSS, MiB | 221 | 227 | 223 |
 
 </details>
 
-![Past memory, phases](2026-11-30-standard-062389c/beyond-memory-phases.svg)
+![Past memory, phases](2026-12-03-standard-31ee0f7/beyond-memory-phases.svg)
 
-![Past memory, ycsb](2026-11-30-standard-062389c/beyond-memory-ycsb.svg)
+![Past memory, ycsb](2026-12-03-standard-31ee0f7/beyond-memory-ycsb.svg)
 
 <details><summary>Past memory: every number</summary>
 
 | phase | roble | RocksDB | encina |
 |---|---:|---:|---:|
-| load | 1.27M | 995.6k | 1.64M |
-| scan | 8.13M · p50 0.1 µs | 5.43M · p50 0.1 µs | 4.33M · p50 0 µs |
-| scan-rev | 4.97M · p50 0.1 µs | 1.42M · p50 0.1 µs | — |
-| get | 42.4k · p50 2.5 µs | 46.1k · p50 2.8 µs | 57.9k · p50 1.1 µs |
-| floor | 40.4k · p50 3.1 µs | 40.0k · p50 5.1 µs | 61.9k · p50 1.1 µs |
-| scan-short | 13.1k · p50 18.9 µs | 15.0k · p50 18.9 µs | 19.7k · p50 14.5 µs |
-| checkpoint | 135 · p50 7241.7 µs | 91 · p50 10747.9 µs | — |
-| ycsb-A | 99.4k · p50 1.7 µs | 93.7k · p50 1.7 µs | 1.9k · p50 270.3 µs |
-| ycsb-B | 47.1k · p50 2.8 µs | 53.2k · p50 3 µs | 13.3k · p50 1.6 µs |
-| ycsb-C | 47.6k · p50 2.6 µs | 46.9k · p50 2.9 µs | 47.4k · p50 1.3 µs |
-| ycsb-D | 125.8k · p50 1.1 µs | 125.2k · p50 1.1 µs | 33.0k · p50 0.9 µs |
-| ycsb-E | 9.8k · p50 69.6 µs | 9.5k · p50 71.2 µs | 10.5k · p50 84 µs |
-| ycsb-F | 54.1k · p50 2.8 µs | 49.2k · p50 2.8 µs | 1.3k · p50 268.3 µs |
-| peak RSS, MiB | 302 | 296 | 295 |
+| load | 1.48M | 1.18M | 2.03M |
+| scan | 16.48M · p50 0 µs | 6.52M · p50 0.1 µs | 5.28M · p50 0 µs |
+| scan-rev | 9.12M · p50 0 µs | 1.91M · p50 0.1 µs | — |
+| get | 61.9k · p50 1.6 µs | 60.0k · p50 2 µs | 64.6k · p50 0.8 µs |
+| floor | 60.6k · p50 2.3 µs | 54.0k · p50 4 µs | 67.4k · p50 0.8 µs |
+| scan-short | 22.4k · p50 6.7 µs | 18.0k · p50 12.7 µs | 22.6k · p50 8.9 µs |
+| checkpoint | 209 · p50 4685.8 µs | 146 · p50 6684.7 µs | — |
+| ycsb-A | 133.3k · p50 1.2 µs | 134.3k · p50 1.2 µs | 3.1k · p50 215 µs |
+| ycsb-B | 65.5k · p50 1.6 µs | 64.5k · p50 2 µs | 22.1k · p50 1 µs |
+| ycsb-C | 61.3k · p50 1.7 µs | 58.3k · p50 2.2 µs | 64.6k · p50 0.9 µs |
+| ycsb-D | 178.1k · p50 0.8 µs | 167.1k · p50 0.8 µs | 59.5k · p50 0.5 µs |
+| ycsb-E | 14.3k · p50 60.9 µs | 13.1k · p50 61.2 µs | 12.4k · p50 73.2 µs |
+| ycsb-F | 64.7k · p50 2 µs | 64.9k · p50 2.1 µs | 3.3k · p50 214 µs |
+| peak RSS, MiB | 309 | 300 | 295 |
 
 </details>
 
