@@ -1351,25 +1351,11 @@ pub(crate) fn written_over(
     }
 }
 
-/// Whether any table's range tombstone covers `user` with a sequence number
-/// above `seq`.
+/// The range tombstone of `table` that covers `user` with a sequence number
+/// above `seq`, if it has one, whose span a scan can then skip whole.
 ///
 /// A tombstone deletes what came before it, so this is a sequence-number
-/// comparison and not a level one. Shared by `get` and by scans, because a key
-/// that one hides and the other shows would be worse than either.
-pub fn covered_by_tombstone<D: Disk>(
-    tables: &[Rc<OpenTable<D>>],
-    user: &[u8],
-    seq: u64,
-) -> Result<bool> {
-    Ok(tables
-        .iter()
-        .any(|table| covering_tombstone(table, user, seq).is_some()))
-}
-
-/// The range tombstone of `table` that covers `user` with a sequence number
-/// above `seq`, if it has one: what [`covered_by_tombstone`] asks, with the
-/// tombstone that answered, whose span a scan can then skip whole.
+/// comparison and not a level one.
 pub(crate) fn covering_tombstone<'t, D: Disk>(
     table: &'t OpenTable<D>,
     user: &[u8],

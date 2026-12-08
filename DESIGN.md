@@ -1038,6 +1038,25 @@ that cannot hold the key; Oxia arrives at the same place from the other side,
 seeking a cloned iterator with `SeekPrefixGE`. Filters answer about point keys
 only, so a range tombstone is searched for without them.
 
+**A snapshot's lookup is the store's, at the snapshot's sequence number.** It
+had one of its own, which copied the versions it stepped over, searched every
+table that might hold the key however old, with an iterator made for each,
+and made and dropped a scan for each ordered comparison: some ten allocations
+for a key it found, three or four for one it did not, and up to thirty-six
+for an ordered comparison. That is the read Oxia makes for the record behind
+every index entry it scans, on a path that must not allocate. The store and a
+snapshot are now two views of one read (`crate::read`), each saying where its
+version and memtables come from and how far it sees. The store sees
+everything. A snapshot sees nothing above its sequence number, which matters
+only in its memtables, since they go on being written to after it is made: a
+lookup steps past the versions above that number and passes over the range
+tombstones above it, and needs no such step in a table, because none in the
+snapshot's version was written after it. So `Snapshot::get_into` reads into a
+kept `GetBuf` as `Db::get_into` does — the same filters, the same tables left
+unopened as too old, the same parked scan — and once warm allocates nothing
+under any comparison, found or not (`tests/allocations.rs`). `Snapshot::get`
+is that read into a buffer of its own.
+
 The prefix itself is not roble's. Oxia's goes through its own key encoder,
 which can map one prefix to several ranges, and a plain byte prefix is the
 range `[p, p+1)`. roble offers the view and the range; the bounds are the
@@ -2509,11 +2528,13 @@ db.flush().await?;                     // a table; the logs it covers can go
 
 let last = db.get(b"/users/zzzz", Comparison::Floor).await?;   // Option<Found>, key and value
 
-let snap = db.snapshot()?;             // one instant, every table held open
+let snap = db.snapshot()?;             // one instant, every table kept from the sweep
 let mut scan = snap.range(&b"/users/"[..]..&b"/users0"[..])?;
 scan.first().await?;
 while scan.is_valid() { /* scan.key(), scan.value() */ scan.next().await?; }
 let other = snap.get(b"/sessions/7", Comparison::Equal).await?;   // outside those bounds
+let mut buf = GetBuf::new();           // kept across reads, so a warm one allocates nothing
+let hit = snap.get_into(b"/sessions/8", Comparison::Equal, &mut buf).await?;   // buf.key(), buf.value()
 
 db.checkpoint("snapshots/3").await?;   // a directory Go Pebble opens
 db.close().await?;                     // background work done, directory released
@@ -2535,7 +2556,7 @@ The Oxia mapping, so the surface is complete rather than approximately right:
 | batch `Count`, `Size`, `Checksum` | `count`, `len`, `as_bytes` — the Pebble repr, so a checksum over it matches Go |
 | `Get` with `ComparisonType` | `get` with `Comparison` |
 | `KeyRangeScan`, `RangeScan`, `KeyRangeScanReverse` | `range`, stepped with `first`/`next`, or `last`/`prev` for reverse |
-| `KeyPrefixIterator` with `Lookup` | `snapshot()`, then `range` and `get` on it (§6) |
+| `KeyPrefixIterator` with `Lookup` | `snapshot()`, then `range`, and `get` or `get_into`, on it (§6) |
 | `Snapshot`, `SnapshotLoader` | `checkpoint`, and opening a directory of received files |
 | `Flush`, `Close`, `Delete`, `DiskSpaceUsage` | `flush`, `close`, `destroy`, `disk_usage` |
 | `pebble.Open` of a shard's path, new or returning | `open_with` with `create_if_missing` (§6) |

@@ -25,7 +25,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
 
 use roble::sim::{SimEnv, SimFs};
-use roble::{Comparison, Disk, Fs, Options, WriteBuf};
+use roble::{Comparison, Disk, Fs, GetBuf, Options, WriteBuf};
 use roble_format::batch::Batch;
 use roble_format::files;
 
@@ -200,6 +200,188 @@ async fn a_snapshot_gets_under_every_comparison_what_the_store_had() {
             found,
             "{how:?} of {probe:?}"
         );
+    }
+}
+
+/// What a store holding `model` answers to `probe` under `how`.
+fn answer(model: &Model, probe: &[u8], how: Comparison) -> Option<roble::Found> {
+    let bounds = match how {
+        Comparison::Equal => (Included(probe), Included(probe)),
+        Comparison::Floor => (Unbounded, Included(probe)),
+        Comparison::Lower => (Unbounded, Excluded(probe)),
+        Comparison::Ceiling => (Included(probe), Unbounded),
+        Comparison::Higher => (Excluded(probe), Unbounded),
+    };
+    let mut within = model.range::<[u8], _>(bounds);
+    let (key, value) = match how {
+        Comparison::Floor | Comparison::Lower => within.next_back(),
+        _ => within.next(),
+    }?;
+    Some(roble::Found {
+        key: key.clone(),
+        value: value.clone(),
+    })
+}
+
+/// A snapshot's `get_into` answers what its `get` does under every
+/// comparison, and both answer what the snapshot saw.
+///
+/// What it saw is a model kept beside the writes, so neither read is judged
+/// only against the other. The writes before the snapshot leave it keys in
+/// L1, in L0 and in the memtable, and in each a point deletion and a range
+/// deletion. The writes after it rewrite, delete and range-delete keys whose
+/// version it sees in each of those places, write back keys it sees deleted,
+/// and add keys around and between them, all in the memtable the snapshot
+/// holds: the versions and tombstones a lookup has to pass over. Asked again
+/// once those writes are flushed and everything compacted down, when the
+/// store's version names none of the snapshot's tables and the store has let
+/// go of the snapshot's memtable.
+///
+/// One buffer serves every read, so that an answer one read leaves behind
+/// would show in the next.
+#[compio::test]
+async fn a_snapshots_get_into_answers_what_its_get_does_and_what_it_saw() {
+    let env = SimEnv::new();
+    let db = roble::open_with(
+        &env,
+        Path::new("/db"),
+        Options::new()
+            .create_if_missing(true)
+            .disable_automatic_compactions(true)
+            .background_tasks(false),
+    )
+    .await
+    .expect("create");
+    let key = |i: usize| format!("k{i:02}").into_bytes();
+    let mut model = Model::new();
+
+    // L1: k00 to k39.
+    write(&db, |b| {
+        for i in 0..40 {
+            b.put(&key(i), b"l1").expect("put");
+        }
+    })
+    .await;
+    model.extend((0..40).map(|i| (key(i), b"l1".to_vec())));
+    let flushed = db.flush().await.expect("flush").expect("a table");
+    db.compact(0, &[flushed]).await.expect("compact into L1");
+
+    // L0: a rewrite, a point deletion and a range deletion over L1's keys.
+    write(&db, |b| {
+        b.put(&key(5), b"l0").expect("put");
+        b.delete(&key(10)).expect("delete");
+        b.delete_range(&key(20), &key(23)).expect("delete range");
+    })
+    .await;
+    model.insert(key(5), b"l0".to_vec());
+    model.remove(&key(10));
+    for i in 20..23 {
+        model.remove(&key(i));
+    }
+    db.flush().await.expect("flush").expect("a table");
+
+    // The memtable: the same three, then a key the range deletion hid
+    // written back, and keys no table holds.
+    write(&db, |b| {
+        b.put(&key(6), b"mem").expect("put");
+        b.delete(&key(11)).expect("delete");
+        b.delete_range(&key(30), &key(34)).expect("delete range");
+    })
+    .await;
+    write(&db, |b| {
+        b.put(&key(31), b"mem").expect("put");
+        for i in 40..43 {
+            b.put(&key(i), b"mem").expect("put");
+        }
+    })
+    .await;
+    model.insert(key(6), b"mem".to_vec());
+    model.remove(&key(11));
+    for i in 30..34 {
+        model.remove(&key(i));
+    }
+    model.insert(key(31), b"mem".to_vec());
+    model.extend((40..43).map(|i| (key(i), b"mem".to_vec())));
+    {
+        let versions = db.versions();
+        let levels: Vec<usize> = (0..2).map(|l| versions.version.level(l).len()).collect();
+        assert_eq!(levels, [1, 1], "a table in L0 above one in L1");
+    }
+
+    let snap = db.snapshot().expect("snapshot");
+
+    // Into the memtable the snapshot holds, none of it the snapshot's to see.
+    write(&db, |b| {
+        // Rewrites of keys whose version it sees in L1, in L0 and in the
+        // memtable, and deletions of the first and the last.
+        for i in [0, 5, 6] {
+            b.put(&key(i), b"after").expect("put");
+        }
+        b.delete(&key(7)).expect("delete");
+        b.delete(&key(40)).expect("delete");
+        b.delete_range(&key(1), &key(3)).expect("delete range");
+        b.delete_range(&key(41), &key(42)).expect("delete range");
+        // Keys it sees deleted, written back: by a point deletion in L0 and
+        // in the memtable, and by a range deletion in each.
+        for i in [10, 11, 21, 32] {
+            b.put(&key(i), b"after").expect("put");
+        }
+        // Keys it does not see at all: below everything, between two of its
+        // keys, and above everything.
+        for k in [&b"a"[..], b"k05a", b"z"] {
+            b.put(k, b"after").expect("put");
+        }
+    })
+    .await;
+    assert_eq!(
+        db.get(&key(6), Comparison::Equal)
+            .await
+            .expect("get")
+            .map(|f| f.value),
+        Some(b"after".to_vec()),
+        "the store itself reads the writes made after the snapshot"
+    );
+
+    let mut probes = vec![Vec::new(), vec![0xff; 8]];
+    for k in (0..45)
+        .map(key)
+        .chain([b"a".to_vec(), b"k05a".to_vec(), b"z".to_vec()])
+    {
+        probes.push([k.as_slice(), &[0]].concat());
+        probes.push(k);
+    }
+    let comparisons = [
+        Comparison::Equal,
+        Comparison::Floor,
+        Comparison::Ceiling,
+        Comparison::Lower,
+        Comparison::Higher,
+    ];
+
+    let mut buf = GetBuf::new();
+    for stage in ["in the memtable", "flushed and compacted"] {
+        if stage == "flushed and compacted" {
+            compact_all(&db).await;
+            assert!(
+                db.versions().version.level(0).is_empty(),
+                "every table left L0"
+            );
+        }
+        for probe in &probes {
+            for how in comparisons {
+                let want = answer(&model, probe, how);
+                let at = format!("{stage}: {how:?} of {:?}", String::from_utf8_lossy(probe));
+                assert_eq!(snap.get(probe, how).await.expect("get"), want, "{at}");
+                let found = snap.get_into(probe, how, &mut buf).await.expect("get_into");
+                assert_eq!(found, want.is_some(), "{at}");
+                let (key, value) = want.map(|f| (f.key, f.value)).unwrap_or_default();
+                assert_eq!(
+                    (buf.key(), buf.value()),
+                    (key.as_slice(), value.as_slice()),
+                    "{at}"
+                );
+            }
+        }
     }
 }
 
