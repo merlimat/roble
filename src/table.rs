@@ -1269,8 +1269,14 @@ impl<D: Disk> TableIter<D> {
         let start = first_block_at_or_after(&self.table.index, target)?;
         if start >= self.table.index.len() {
             // Past every separator: nothing in this table reaches the target.
+            // The cursor is put on no entry rather than replaced, so it keeps
+            // the buffers it has grown: a scan's level hands it on to the
+            // next table it opens, and a kept `GetBuf` to the next scan, and
+            // a new one there grew its buffers again. A seek lands here when
+            // a range deletion takes the table's bounds past its last point
+            // key and the target falls between the two.
             self.load(self.table.index.len().saturating_sub(1)).await?;
-            self.cursor = roble_format::block::restart::DataCursor::new(self.table.footer.format);
+            self.cursor.invalidate();
             return Ok(());
         }
         self.load(start).await?;
