@@ -84,7 +84,6 @@ use std::cell::RefCell;
 use crate::memtable::{Memtable, MemtableCursor};
 use crate::table::{OpenTable, TableIter, covering_tombstone, is_deletion};
 use crate::version::{Table, Version};
-use roble_format::TableFormat;
 use roble_format::block::restart::DataCursor;
 
 /// One source of entries in a merge: a level's tables, or a memtable.
@@ -224,7 +223,7 @@ struct Level<D: Disk> {
     /// scan this one was rebuilt out of ([`Scan::rebuild`]). A cursor
     /// assembles the key it is on into a buffer, and a fresh one per table
     /// opened is an allocation per table.
-    cursor: Option<(TableFormat, DataCursor)>,
+    cursor: Option<DataCursor>,
 }
 
 impl<D: Disk> Level<D> {
@@ -234,7 +233,7 @@ impl<D: Disk> Level<D> {
         level: u32,
         from: usize,
         to: usize,
-        cursor: Option<(TableFormat, DataCursor)>,
+        cursor: Option<DataCursor>,
     ) -> Self {
         Level {
             version: Rc::clone(version),
@@ -250,7 +249,7 @@ impl<D: Disk> Level<D> {
     }
 
     /// The block cursors it holds, for the next scan to build on.
-    fn into_cursors(self) -> impl Iterator<Item = (TableFormat, DataCursor)> {
+    fn into_cursors(self) -> impl Iterator<Item = DataCursor> {
         self.iter
             .map(TableIter::into_cursor)
             .into_iter()
@@ -940,7 +939,7 @@ pub struct Scan<F: Fs = crate::FileFs> {
     /// What a [`Scan::rebuild`] builds the next sources out of: the block
     /// cursors of the levels it took apart, and the key buffers of its
     /// memtable sources.
-    cursors: Vec<(TableFormat, DataCursor)>,
+    cursors: Vec<DataCursor>,
     mem_keys: Vec<Vec<u8>>,
     /// Whether this scan is one the store counts as open: from a rebuild to
     /// the [`Scan::park`] or the drop after it.

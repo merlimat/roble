@@ -949,7 +949,18 @@ place of its own; and an iterator built over a table holding nothing but a
 range deletion took a new one in place of the one it was handed, which the
 level carried on to the next table it opened. Both now put the cursor they
 have on no entry and keep it, and the test probes a store with each kind of
-table: 70 allocations a round apiece without that.
+table: 70 allocations a round apiece without that. And a cursor kept from a
+table of one format was replaced on a table of another, since the format
+decides whether a `SET` value carries a prefix byte. A store carried over
+from Pebble keeps tables of older formats until they are rewritten. There
+`Equal` made a new cursor whenever it searched a table of the other format
+from the last, and a scan whenever a level was handed one of the other
+format: a level moving between its own tables, and, with the rebuild handing
+the cursors back in reverse order, every ordered lookup where the levels'
+formats differed. A cursor now takes the format of the table it is handed
+to. The test's store holds a Pebblev2 table Go wrote, beside and under
+Pebblev4 ones, where 600 `Equal` lookups allocated 400 times and 4,960
+ordered ones 28,720 times without that.
 ### `delete_range(start..end)`
 
 A range tombstone, written to the memtable's range-deletion skiplist and then to

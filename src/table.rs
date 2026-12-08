@@ -613,29 +613,29 @@ impl<D: Disk> OpenTable<D> {
     /// `cursor` is the caller's: a block cursor assembles the prefix-compressed
     /// key it is on into a `Vec`, so building one per table searched was an
     /// allocation per table, and the only one a warm lookup had left. It is
-    /// reused untouched rather than reset, because `seek_ge` places itself
-    /// from the restart array and overwrites every field — a cursor last used
-    /// on another block, or another table, carries nothing into this one.
+    /// reused rather than reset, because `seek_ge` places itself from the
+    /// restart array and overwrites every field — a cursor last used on
+    /// another block, or another table, carries nothing into this one.
     ///
-    /// The format it was built for is kept beside it. A cursor cannot be
-    /// asked, and the format decides whether a `SET` value carries a prefix
-    /// byte, so one built for a different format is replaced rather than
-    /// reused.
+    /// Its format is set to this table's before it seeks: the format decides
+    /// whether a `SET` value carries a prefix byte, and is the one thing a
+    /// seek does not set. A cursor built for another format was replaced instead, so
+    /// in a store holding tables of two formats, as one carried over from
+    /// Pebble does, a lookup that searched a table of the other format from
+    /// the last one made a new cursor.
     pub async fn seek_ge_into(
         &self,
         target: &[u8],
-        cursor: &mut Option<(roble_format::TableFormat, DataCursor)>,
+        cursor: &mut Option<DataCursor>,
         key: &mut Vec<u8>,
         value: &mut Vec<u8>,
     ) -> Result<bool> {
+        let cursor = cursor.get_or_insert_with(|| DataCursor::new(self.footer.format));
+        cursor.set_format(self.footer.format);
         let start = first_block_at_or_after(&self.index, target)?;
         for entry in &self.index[start..] {
             let held = self.block(entry.handle, Caching::Keep).await?;
             let (block, summary) = held.searchable()?;
-            if !matches!(cursor, Some((format, _)) if *format == self.footer.format) {
-                *cursor = Some((self.footer.format, block.data_cursor(self.footer.format)));
-            }
-            let (_, cursor) = cursor.as_mut().expect("set just above");
             cursor.seek_ge_summarized(&block, summary, target)?;
             if cursor.is_valid() {
                 self.entry_into(&block, cursor, key, value).await?;
@@ -921,9 +921,9 @@ impl<D: Disk> OpenTable<D> {
         self.iter_with(Caching::Keep)
     }
 
-    /// The same, on a block cursor kept from another iterator, if it was
-    /// built for this table's format: a cursor assembles the key it is on
-    /// into a buffer, and reusing one is reusing that buffer.
+    /// The same, on a block cursor kept from another iterator: a cursor
+    /// assembles the key it is on into a buffer, and reusing one is reusing
+    /// that buffer.
     ///
     /// The cursor is put on no entry, as a new one is. A table with no data
     /// blocks, such as one holding nothing but a range deletion, is
@@ -936,19 +936,26 @@ impl<D: Disk> OpenTable<D> {
     /// carried the new one on to the next table it opened: a warm ordered
     /// lookup through a kept [`crate::GetBuf`] that went that way grew a
     /// cursor's buffers again on every call.
+    ///
+    /// Its format is set to this table's as well, which decides whether a
+    /// `SET` value carries a prefix byte. One built for another format was
+    /// replaced instead: in a store holding tables of two formats, a level
+    /// made a new cursor whenever it moved onto a table of the other format,
+    /// and since a scan rebuilt out of another hands its levels the cursors
+    /// back in reverse order, a warm ordered lookup through a kept
+    /// [`crate::GetBuf`] made new ones on every call where its levels'
+    /// formats differed.
     pub(crate) fn iter_reusing(
         self: &Rc<Self>,
-        cursor: Option<(
-            roble_format::TableFormat,
-            roble_format::block::restart::DataCursor,
-        )>,
+        cursor: Option<roble_format::block::restart::DataCursor>,
     ) -> TableIter<D> {
         let cursor = match cursor {
-            Some((format, mut cursor)) if format == self.footer.format => {
+            Some(mut cursor) => {
                 cursor.invalidate();
+                cursor.set_format(self.footer.format);
                 cursor
             }
-            _ => roble_format::block::restart::DataCursor::new(self.footer.format),
+            None => roble_format::block::restart::DataCursor::new(self.footer.format),
         };
         TableIter {
             caching: Caching::Keep,
@@ -1000,15 +1007,10 @@ impl<D: Disk> TableIter<D> {
         &self.table
     }
 
-    /// Its block cursor, with the format it was built for, to build another
-    /// iterator on ([`OpenTable::iter_reusing`]).
-    pub(crate) fn into_cursor(
-        self,
-    ) -> (
-        roble_format::TableFormat,
-        roble_format::block::restart::DataCursor,
-    ) {
-        (self.table.footer.format, self.cursor)
+    /// Its block cursor, to build another iterator on
+    /// ([`OpenTable::iter_reusing`]).
+    pub(crate) fn into_cursor(self) -> roble_format::block::restart::DataCursor {
+        self.cursor
     }
 
     /// The encoded internal key it is on.

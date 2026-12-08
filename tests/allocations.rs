@@ -398,6 +398,184 @@ async fn a_warm_ordered_lookup_through_a_table_of_only_a_range_deletion_allocate
     );
 }
 
+/// The `i`th key of the Pebblev2 table in `format/tests/golden`, which holds
+/// the first twenty at sequence numbers 300 to 319, the `i`th valued `old-i`
+/// (`pebblev2.dump` beside it).
+fn pebblev2_key(i: u32) -> Vec<u8> {
+    format!("/oxia/default/shard-0001/users/{i:08}").into_bytes()
+}
+
+/// A store in `dir` whose one table is that Pebblev2 table, at L6, which
+/// nothing compacts while it is counted.
+///
+/// roble writes only Pebblev4, so a table of an older format has to be one
+/// Pebble wrote: the fixture is copied in and named at L6 in a MANIFEST
+/// written by hand, as `tests/lsm` writes one, beside an empty log.
+async fn store_over_pebblev2(dir: &Path) -> roble::Db {
+    use roble_format::files::{MARKER_FORMAT_VERSION, MARKER_MANIFEST, marker_filename};
+    use roble_format::key::{self, Kind};
+    use roble_format::manifest::{NewTable, VersionEdit};
+    use roble_format::record::RecordWriter;
+
+    let sst = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("format/tests/golden/pebblev2.sst"),
+    )
+    .expect("read the fixture");
+    std::fs::create_dir(dir).expect("create");
+    std::fs::write(dir.join("000004.sst"), &sst).expect("write the table");
+    std::fs::write(dir.join("000002.log"), RecordWriter::recyclable(2).finish())
+        .expect("write the log");
+    let edit = VersionEdit {
+        comparer_name: Some("leveldb.BytewiseComparator".to_string()),
+        min_unflushed_log_num: Some(2),
+        next_file_num: Some(5),
+        last_seq_num: Some(319),
+        new_tables: vec![NewTable {
+            level: 6,
+            file_num: 4,
+            size: sst.len() as u64,
+            smallest: key::encode(&pebblev2_key(0), 300, Kind::Set),
+            largest: key::encode(&pebblev2_key(19), 319, Kind::Set),
+            smallest_seq_num: 300,
+            largest_seq_num: 319,
+            marked_for_compaction: false,
+            creation_time: 0,
+        }],
+        ..Default::default()
+    };
+    let mut manifest = RecordWriter::legacy();
+    manifest
+        .write_record(&edit.encode())
+        .expect("frame the edit");
+    std::fs::write(dir.join("MANIFEST-000001"), manifest.finish()).expect("write the MANIFEST");
+    for marker in [
+        marker_filename(MARKER_FORMAT_VERSION, 1, "016"),
+        marker_filename(MARKER_MANIFEST, 1, "MANIFEST-000001"),
+    ] {
+        std::fs::write(dir.join(marker), b"").expect("write a marker");
+    }
+    roble::open_with(
+        &roble::DefaultEnv,
+        dir,
+        roble::Options::new().disable_automatic_compactions(true),
+    )
+    .await
+    .expect("open")
+}
+
+/// A warm lookup allocates nothing in a store whose tables are of more than
+/// one format.
+///
+/// The format decides whether a `SET` value carries a prefix byte, so a
+/// block cursor kept from a table of one format was replaced, not reused,
+/// on a table of another. A store carried over from Pebble holds its tables
+/// at the formats they were written at until each is rewritten, and roble
+/// writes Pebblev4 alone. Here L6 holds a Pebblev2 table Go Pebble wrote and
+/// a Pebblev4 one beside it, and L0 a Pebblev4 table over the first.
+/// `Equal` made a new cursor whenever it searched a table of the other
+/// format from the last one: 400 times in the 600 lookups counted. A scan
+/// made one whenever a level was handed a cursor of the other format: as it
+/// moved between its own tables, and, since a rebuilt scan hands its levels
+/// the cursors back in reverse order, on every lookup where its two levels'
+/// formats differed: 28,720 times in the 4,960 ordered lookups.
+///
+/// The answers are checked too, after the counted rounds and for all five
+/// comparisons: a cursor reading a table as another format reads every value
+/// a byte off.
+#[compio::test]
+async fn a_warm_lookup_across_tables_of_two_formats_allocates_nothing() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let db = store_over_pebblev2(&tmp.path().join("db")).await;
+    // Past the old table's keys, so compacted down beside it, not into it.
+    let beside: Vec<Vec<u8>> = (20..30).map(pebblev2_key).collect();
+    table_at(&db, &beside, b"beside", 6).await;
+    // Every other key of the old table, written again over it.
+    let over: Vec<Vec<u8>> = (1..20).step_by(2).map(pebblev2_key).collect();
+    table_at(&db, &over, b"over", 0).await;
+    let levels = db.levels().expect("levels");
+    let tables: Vec<Vec<u64>> = levels
+        .iter()
+        .map(|l| l.tables.iter().map(|t| t.file_num).collect())
+        .collect();
+    assert!(
+        tables[0].len() == 1
+            && tables[1..6].iter().all(Vec::is_empty)
+            && tables[6].len() == 2
+            && tables[6][0] == 4,
+        "one table in L0, over the Pebblev2 table and one beside it in L6: {tables:?}"
+    );
+
+    let mut model = std::collections::BTreeMap::new();
+    for i in 0..20 {
+        model.insert(pebblev2_key(i), format!("old-{i}").into_bytes());
+    }
+    for key in &over {
+        model.insert(key.clone(), b"over".to_vec());
+    }
+    for key in &beside {
+        model.insert(key.clone(), b"beside".to_vec());
+    }
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+
+    // `Equal` on every key in order, whose first twenty alternate between the
+    // old table and the one over it; and the four ordered comparisons, as
+    // the tests above count them.
+    const ROUNDS: u64 = 20;
+    let mut buf = GetBuf::new();
+    for _ in 0..ROUNDS {
+        for key in &keys {
+            db.get_into(key, Comparison::Equal, &mut buf)
+                .await
+                .expect("get_into");
+        }
+    }
+    let before = allocs();
+    for _ in 0..ROUNDS {
+        for key in &keys {
+            db.get_into(key, Comparison::Equal, &mut buf)
+                .await
+                .expect("get_into");
+        }
+    }
+    let point = allocs() - before;
+    let points = ROUNDS * keys.len() as u64;
+    let probes = probes_around(&keys);
+    let (ordered, lookups) = warm_ordered_lookups(&db, &probes).await;
+    assert_eq!(
+        (point, ordered),
+        (0, 0),
+        "{points} warm point lookups allocated {point} times, {:.3} each, and \
+         {lookups} warm ordered lookups {ordered} times, {:.3} each",
+        point as f64 / points as f64,
+        ordered as f64 / lookups as f64
+    );
+
+    use std::ops::Bound::{Excluded, Unbounded};
+    for probe in &probes {
+        for how in [
+            Comparison::Equal,
+            Comparison::Floor,
+            Comparison::Ceiling,
+            Comparison::Lower,
+            Comparison::Higher,
+        ] {
+            let want = match how {
+                Comparison::Equal => model.get_key_value(probe),
+                Comparison::Floor => model.range(..=probe.clone()).next_back(),
+                Comparison::Ceiling => model.range(probe.clone()..).next(),
+                Comparison::Lower => model.range(..probe.clone()).next_back(),
+                Comparison::Higher => model.range((Excluded(probe.clone()), Unbounded)).next(),
+            };
+            let found = db.get_into(probe, how, &mut buf).await.expect("get_into");
+            assert_eq!(
+                found.then(|| (buf.key(), buf.value())),
+                want.map(|(k, v)| (k.as_slice(), v.as_slice())),
+                "{how:?} of {probe:?}"
+            );
+        }
+    }
+}
+
 /// A store holding the fixture, and a snapshot of it whose memtable goes on
 /// being written to: the keys the snapshot reads in the fixture's tables and
 /// in its own memtable, and the snapshot.

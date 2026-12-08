@@ -898,6 +898,15 @@ impl DataCursor {
         self.inner.invalidate();
     }
 
+    /// Decodes values as a table of `format` holds them from here on,
+    /// keeping its buffers: for a cursor taken from a table of one format to
+    /// read blocks of another. The entry it is on, if any, is still the old
+    /// block's, so this is for a cursor about to be positioned afresh or put
+    /// on no entry.
+    pub fn set_format(&mut self, format: TableFormat) {
+        self.format = format;
+    }
+
     /// The current entry's encoded internal key.
     #[inline]
     pub fn raw_key(&self) -> &[u8] {

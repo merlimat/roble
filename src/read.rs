@@ -122,15 +122,12 @@ pub struct GetBuf {
     /// buffer is not; the first comparison on a store makes it, and a buffer
     /// handed to a store with another disk makes it again.
     scan: KeptScan,
-    /// A block cursor, with the table format it was built for.
+    /// A block cursor, of whatever table it last searched.
     ///
     /// A cursor assembles the prefix-compressed key it is on into a `Vec`, so
     /// one built per table searched was an allocation per table — the last
     /// one a warm lookup made ([`crate::table::OpenTable::seek_ge_into`]).
-    cursor: Option<(
-        roble_format::TableFormat,
-        roble_format::block::restart::DataCursor,
-    )>,
+    cursor: Option<roble_format::block::restart::DataCursor>,
 }
 
 /// A parked [`crate::Scan`], of whatever filesystem it was last made for.
