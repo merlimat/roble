@@ -925,13 +925,17 @@ impl<D: Disk> OpenTable<D> {
     /// built for this table's format: a cursor assembles the key it is on
     /// into a buffer, and reusing one is reusing that buffer.
     ///
-    /// Not for a table with no data blocks, such as one holding nothing but a
-    /// range deletion. Positioning an iterator over that returns before it
-    /// reaches the cursor, so a kept cursor would stay on the entry of the
-    /// table it came from, and the iterator would offer that entry as this
-    /// table's. A level of a scan that moved onto such a table did exactly
-    /// that, and the merge took an older version from a deeper level instead
-    /// of the one it had passed over.
+    /// The cursor is put on no entry, as a new one is. A table with no data
+    /// blocks, such as one holding nothing but a range deletion, is
+    /// positioned without reaching its cursor, so a kept one left on the
+    /// entry of the table it came from stayed there, and the iterator offered
+    /// that entry as this table's. A level of a scan that moved onto such a
+    /// table did exactly that, and the merge took an older version from a
+    /// deeper level instead of the one it had passed over. Such a table then
+    /// got a new cursor in place of the one it was handed, and the level
+    /// carried the new one on to the next table it opened: a warm ordered
+    /// lookup through a kept [`crate::GetBuf`] that went that way grew a
+    /// cursor's buffers again on every call.
     pub(crate) fn iter_reusing(
         self: &Rc<Self>,
         cursor: Option<(
@@ -940,7 +944,8 @@ impl<D: Disk> OpenTable<D> {
         )>,
     ) -> TableIter<D> {
         let cursor = match cursor {
-            Some((format, cursor)) if format == self.footer.format && !self.index.is_empty() => {
+            Some((format, mut cursor)) if format == self.footer.format => {
+                cursor.invalidate();
                 cursor
             }
             _ => roble_format::block::restart::DataCursor::new(self.footer.format),
