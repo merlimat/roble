@@ -148,7 +148,18 @@ async fn a_warm_point_lookup_allocates_nothing() {
     );
 }
 
-/// A warm `floor` or `ceiling` through a kept `GetBuf` allocates nothing
+/// Every key, the key after it, and keys below and above them all: probes
+/// that land on a key, between two, and past either end.
+fn probes_around(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut probes = vec![Vec::new(), vec![0xff; 8]];
+    for key in keys {
+        probes.push(key.clone());
+        probes.push([key.as_slice(), b"!"].concat());
+    }
+    probes
+}
+
+/// A warm ordered comparison through a kept `GetBuf` allocates nothing
 /// either.
 ///
 /// The four ordered comparisons are a scan positioned once and read, and a
@@ -158,9 +169,16 @@ async fn a_warm_point_lookup_allocates_nothing() {
 /// one scan parked between calls and rebuilds it in its own allocations, so
 /// once the first few calls have grown every buffer to the size the data
 /// needs there is nothing left to ask the allocator for — this is what says
-/// so. Both directions, because a backward seek and a forward one reach
-/// their answer through different code, and on keys either side of every
-/// stored one, so a probe lands on a key and between two.
+/// so. All four, because a backward seek and a forward one reach their
+/// answer through different code, and on keys either side of every stored
+/// one and past both ends, so a probe lands on a key, between two, and on
+/// nothing.
+///
+/// A `lower` among these steps back past a range deletion the fixture
+/// holds, which seeks a level again to where it has no table; the level let
+/// the cursor of the table it had been on go with its iterator, and the next
+/// scan built itself a new one. That was nine allocations a round of these
+/// probes, when the comparisons here were `floor` and `ceiling` alone.
 #[compio::test]
 async fn a_warm_ordered_lookup_allocates_nothing() {
     let (_tmp, dir) = fixture("db-reads");
@@ -168,20 +186,25 @@ async fn a_warm_ordered_lookup_allocates_nothing() {
         .await
         .expect("open the database Go wrote");
 
-    let mut probes = Vec::new();
+    let mut keys = Vec::new();
     {
         let mut scan = db.range(..).expect("scan");
         scan.first().await.expect("first");
-        while scan.is_valid() && probes.len() < 64 {
-            probes.push(scan.key().to_vec());
-            probes.push([scan.key(), b"!"].concat());
+        while scan.is_valid() && keys.len() < 32 {
+            keys.push(scan.key().to_vec());
             scan.next().await.expect("next");
         }
     }
-    assert!(probes.len() > 2, "the fixture should hold keys to probe");
+    assert!(keys.len() > 1, "the fixture should hold keys to probe");
+    let probes = probes_around(&keys);
 
     let mut buf = GetBuf::new();
-    let comparisons = [Comparison::Floor, Comparison::Ceiling];
+    let comparisons = [
+        Comparison::Floor,
+        Comparison::Ceiling,
+        Comparison::Lower,
+        Comparison::Higher,
+    ];
     // Warm, as the point lookup above is: every buffer grown, every table
     // open, every block cached.
     for _ in 0..20 {
@@ -206,7 +229,7 @@ async fn a_warm_ordered_lookup_allocates_nothing() {
     assert_eq!(
         made,
         0,
-        "{lookups} warm floors and ceilings allocated {made} times, {:.3} each",
+        "{lookups} warm ordered lookups allocated {made} times, {:.3} each",
         made as f64 / lookups as f64
     );
 }
