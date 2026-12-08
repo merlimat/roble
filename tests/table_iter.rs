@@ -911,16 +911,17 @@ async fn a_table_written_with_another_comparer_is_refused() {
 /// One cursor, handed to tables of **different formats**, reads both right.
 ///
 /// `seek_ge_into` takes the caller's cursor so that a point lookup does not
-/// build one per table it searches, and keeps beside it the format it was
-/// built for. That is not bookkeeping: the format decides whether a `SET`
+/// build one per table it searches, and sets it to the format of the table
+/// it searches. That is not bookkeeping: the format decides whether a `SET`
 /// value carries a prefix byte — Pebblev3 added it — so a cursor built for
 /// one format and reused on a table in another would read every value
 /// shifted by a byte. A database Pebble upgraded over time holds tables at
 /// more than one format, so this is reachable and not hypothetical.
 ///
 /// Pebblev2 and Pebblev3 are that pair, and the loop goes round twice: the
-/// second pass hands each table a cursor built for the *other* format, which
-/// is the only arrangement that reaches the check. One pass would not.
+/// second pass hands each table a cursor last used on a table of the
+/// *other* format, both ways round. One pass would hand one only to the
+/// second table.
 #[compio::test]
 async fn one_cursor_serves_tables_of_different_formats() {
     let mut cursor = None;
