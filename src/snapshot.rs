@@ -37,6 +37,14 @@
 //! in, each when it is asked, so that a snapshot costs what is read through
 //! it rather than what the store holds.
 //!
+//! **Its lookups are the store's.** A snapshot is one of the two views
+//! `crate::read` reads through, the store as it stands the other, so a lookup
+//! here skips the tables the store's skips and keeps its ordered comparisons'
+//! scan in the caller's [`GetBuf`], allocating nothing once that is warm.
+//! What only a snapshot meets is a memtable written to after it: a version or
+//! a range tombstone above its sequence number is passed over. Its tables
+//! need no such care, since none in its version was written after it.
+//!
 //! **The prefix is not here.** Oxia's prefix goes through its own key
 //! encoder, which can map one prefix to several ranges; a plain byte prefix is
 //! the range `[p, p+1)`. Either way the bounds are the caller's to compute
@@ -44,28 +52,25 @@
 //! the word "prefix" where the encoding is.
 
 use std::cell::RefCell;
-use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeBounds;
 use std::rc::Rc;
-
-use roble_format::InternalKey;
-use roble_format::key::{self, Kind};
 
 use crate::env::Fs;
 use crate::error::Result;
 use crate::memtable::Memtable;
 use crate::metrics::Metrics;
 use crate::open::Db;
-use crate::read::{Comparison, Found};
-use crate::scan::{Opener, Scan, open_table};
-use crate::table::{covered_by_tombstone, is_deletion};
+use crate::read::{Comparison, Found, GetBuf, View};
+use crate::scan::{Opener, Scan};
+use crate::table::OpenTable;
 use crate::version::Version;
 
 /// A read-only view of a store as it was when the snapshot was made.
 ///
 /// Made by [`Db::snapshot`]. Scans over it see what it saw, whatever the
-/// store does meanwhile, and [`Snapshot::get`] answers about any key at
-/// all rather than only the ones a scan's bounds take in.
+/// store does meanwhile, and [`Snapshot::get`] and [`Snapshot::get_into`]
+/// answer about any key at all rather than only the ones a scan's bounds
+/// take in.
 pub struct Snapshot<F: Fs = crate::FileFs> {
     /// The version as it was, which says which tables there were and where.
     ///
@@ -113,16 +118,8 @@ impl<F: Fs> Snapshot<F> {
     /// can scan a range and then look up keys outside it.
     pub fn range<'k>(&self, range: impl RangeBounds<&'k [u8]>) -> Result<Scan<F>> {
         let (lower, upper) = crate::scan::bounds(&range);
-        let (lower, upper) = (lower.as_deref(), upper.as_deref());
         let mut scan = Scan::empty(Some(Rc::clone(&self.metrics)));
-        scan.rebuild(
-            &self.version,
-            &self.tables,
-            self.memtables.iter().cloned(),
-            self.seq,
-            lower,
-            upper,
-        )?;
+        self.rebuild(&mut scan, lower.as_deref(), upper.as_deref())?;
         Ok(scan)
     }
 
@@ -133,164 +130,80 @@ impl<F: Fs> Snapshot<F> {
     /// a point lookup rather than a scan positioned once, so that it costs
     /// what a point lookup costs: the bloom filters rule out the tables that
     /// cannot hold the key, and a scan consults no filter because a scan asks
-    /// about a range (§6).
+    /// about a range (§6). The other four make a scan bounded on the side the
+    /// comparison decides and take the first or last key in it, as the
+    /// store's do.
     ///
-    /// The other four make a scan bounded on the side the comparison decides
-    /// and take the first or last key in it, as the store's do. The store
-    /// keeps that scan in the caller's [`crate::GetBuf`] between reads; a
-    /// snapshot makes one per call.
+    /// Allocates the answer and the scratch the read needed to find it.
+    /// [`Self::get_into`] is the same read into a [`GetBuf`] the caller
+    /// keeps, which allocates neither once it is warm.
     pub async fn get(&self, key: &[u8], how: Comparison) -> Result<Option<Found>> {
-        let _timer = self.metrics.get.start();
-        let result = self.get_inner(key, how).await;
-        let found = self.metrics.read_errors.saw(result)?;
-        if let Some(found) = &found {
-            self.metrics
-                .read_bytes
-                .add((found.key.len() + found.value.len()) as u64);
-        }
-        Ok(found)
+        let mut buf = GetBuf::new();
+        Ok(self.get_into(key, how, &mut buf).await?.then(|| buf.take()))
     }
 
-    async fn get_inner(&self, key: &[u8], how: Comparison) -> Result<Option<Found>> {
-        let mut scan = match how {
-            Comparison::Equal => {
-                let value = self.lookup_inner(key).await?;
-                return Ok(value.map(|value| Found {
-                    key: key.to_vec(),
-                    value,
-                }));
-            }
-            Comparison::Ceiling => self.range(key..)?,
-            Comparison::Higher => self.range((Excluded(key), Unbounded))?,
-            Comparison::Floor => self.range(..=key)?,
-            Comparison::Lower => self.range(..key)?,
-        };
-        match how {
-            Comparison::Ceiling | Comparison::Higher => scan.first().await?,
-            _ => scan.last().await?,
-        }
-        if !scan.is_valid() {
-            return Ok(None);
-        }
-        Ok(Some(Found {
-            key: scan.key().to_vec(),
-            value: scan.value().to_vec(),
-        }))
+    /// Reads the key `how` says as the snapshot saw it into `buf`, answering
+    /// whether there was one.
+    ///
+    /// [`Db::get_into`] at the snapshot's instant, and the same read: a
+    /// version or a deletion written after the snapshot was made is passed
+    /// over, and the rest is the store's own lookup over the version and
+    /// memtables the snapshot holds.
+    ///
+    /// On `true`, [`GetBuf::key`] and [`GetBuf::value`] hold the answer. On
+    /// `false` both are empty, so the same buffer can be handed back call
+    /// after call without a miss reading as the previous hit. What it holds
+    /// after an `Err` is not defined.
+    ///
+    /// This is the allocation-free read: hand back the same `buf` and, once
+    /// its buffers have reached the sizes the data needs, a lookup in a steady
+    /// state allocates nothing at all. The buffer holds nothing of the
+    /// snapshot between calls, so keeping it keeps no table from the sweep
+    /// once the snapshot is gone.
+    pub async fn get_into(&self, key: &[u8], how: Comparison, buf: &mut GetBuf) -> Result<bool> {
+        self.read_into(key, how, buf).await
+    }
+}
+
+/// The store as the snapshot saw it: the version, the memtables and the
+/// sequence number it was made with, whatever the store has done since.
+impl<F: Fs> View<F> for Snapshot<F> {
+    fn metrics(&self) -> &Rc<Metrics> {
+        &self.metrics
     }
 
-    async fn lookup_inner(&self, user: &[u8]) -> Result<Option<Vec<u8>>> {
-        let target = key::search_key(user);
-        // The newest version of `user` the snapshot can see: its sequence
-        // number, its kind, and its value.
-        let mut best: Option<(u64, Kind, Vec<u8>)> = None;
+    /// Its own: its memtables go on being written to, and what was written
+    /// after it is above this.
+    fn seq(&self) -> u64 {
+        self.seq
+    }
 
-        // Every version has to be stepped over rather than only the newest
-        // one read, which is where this parts company with `crate::read`'s
-        // point lookup: that one has no instant to respect, so the first
-        // entry a seek finds for the key is its answer. Here the newest
-        // version may have been written after the snapshot, and then the one
-        // below it is the answer.
-        for held in &self.memtables {
-            let memtable = held.borrow();
-            let mut cursor = memtable.cursor();
-            cursor.seek_ge(&memtable, &target)?;
-            while cursor.is_valid() {
-                let here = cursor.key(&memtable).to_vec();
-                let k = InternalKey::decode(&here)?;
-                if k.user_key != user {
-                    break;
-                }
-                // `<=` and not `crate::scan`'s `visible_at`: that one also
-                // admits the stand-in numbers of an uncommitted batch, and a
-                // snapshot's memtables are the store's own, never a batch
-                // index.
-                if k.seq_num <= self.seq && best.as_ref().is_none_or(|(seq, _, _)| k.seq_num > *seq)
-                {
-                    best = Some((k.seq_num, k.kind, cursor.value(&memtable).to_vec()));
-                }
-                cursor.next(&memtable);
-            }
-        }
+    fn version(&self) -> Rc<Version> {
+        Rc::clone(&self.version)
+    }
 
-        // The tables whose bounds contain the key, which are the only ones
-        // that can hold a version of it or a tombstone over it: a table's
-        // bounds take in its range deletions as well as its point keys
-        // (`crate::flush`). Opened here, as the lookup reaches them.
-        let mut containing = Vec::new();
-        self.version.tables_containing(user, &mut containing)?;
-        let mut bracketing = Vec::with_capacity(containing.len());
-        for (file_num, _) in containing {
-            bracketing.push(open_table(&*self.tables, file_num).await?);
-        }
+    fn memtables_each(&self) -> impl Iterator<Item = Rc<RefCell<Memtable>>> {
+        self.memtables.iter().cloned()
+    }
 
-        // The same rule over the tables, where it is the rule and not a
-        // filter: no table a snapshot holds can carry a version above it,
-        // because every entry in one was written before the snapshot was made
-        // and a table written afterwards is not in its version. So the
-        // comparison below is always true here, and a mutation that removes
-        // it survives — stated rather than tested (§12), because the
-        // alternative is a reader having to prove that invariant before
-        // believing the loop.
-        for table in &bracketing {
-            if !table.may_contain(user)? {
-                continue;
-            }
-            let mut it = table.iter();
-            it.seek_ge(&target).await?;
-            while it.is_valid() {
-                // The trailer read out of the borrowed key rather than out of
-                // a copy of it, and the value without a second copy of that
-                // key beside it. The copy was here to end the borrow before
-                // the call below; scoping it to the three scalars this needs
-                // ends the borrow just as well, and `value_into` never builds
-                // the key it was going to throw away. Two allocations a
-                // version stepped over, both of them of the same key.
-                let (seq_num, kind, matches) = {
-                    let k = InternalKey::decode(it.key())?;
-                    (k.seq_num, k.kind, k.user_key == user)
-                };
-                if !matches {
-                    break;
-                }
-                if seq_num <= self.seq && best.as_ref().is_none_or(|(seq, _, _)| seq_num > *seq) {
-                    let mut value = Vec::new();
-                    it.value_into(&mut value).await?;
-                    best = Some((seq_num, kind, value));
-                }
-                it.next().await?;
-            }
-        }
+    async fn open_table(&self, file_num: u64) -> Result<Rc<OpenTable<F::Disk>>> {
+        crate::scan::open_table(&*self.tables, file_num).await
+    }
 
-        let Some((seq, kind, value)) = best else {
-            return Ok(None);
-        };
-        if is_deletion(kind) {
-            return Ok(None);
-        }
-
-        // A filter answers about point keys, and a range deletion is not one:
-        // it lives in a block of its own and no filter knows about it. So a
-        // table whose filter rejected the key above is consulted here all the
-        // same, and only its bounds may rule it out. `crate::read` splits the
-        // two the same way.
-        if covered_by_tombstone(&bracketing, user, seq)? {
-            return Ok(None);
-        }
-        // And the memtables', which are kept apart from their point keys and
-        // so are in no cursor's way (§4). A tombstone written after the
-        // snapshot is not its business either.
-        for held in &self.memtables {
-            for t in held.borrow().tombstones() {
-                if t.seq_num > seq
-                    && t.seq_num <= self.seq
-                    && t.start.as_slice() <= user
-                    && user < t.end.as_slice()
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(value))
+    fn rebuild(
+        &self,
+        scan: &mut Scan<F>,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<()> {
+        scan.rebuild(
+            &self.version,
+            &self.tables,
+            self.memtables.iter().cloned(),
+            self.seq,
+            lower,
+            upper,
+        )
     }
 }
 

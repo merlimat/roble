@@ -335,6 +335,20 @@ impl<D: Disk> Level<D> {
         Ok(())
     }
 
+    /// Puts the level on no table, keeping the block cursor of the one it
+    /// was on for the next table it opens.
+    ///
+    /// Dropped with the iterator, the cursor was missing from the scan
+    /// rebuilt out of this one, and a level of that scan built one afresh,
+    /// its buffers and all. A seek finds no table this way when a level is
+    /// sought again past a range deletion, so a warm `Lower` through a kept
+    /// [`crate::GetBuf`] that went that way allocated on every call.
+    fn unload(&mut self) {
+        if let Some(iter) = self.iter.take() {
+            self.cursor = Some(iter.into_cursor());
+        }
+    }
+
     /// Opens the table a deferred level is waiting at and puts it on that
     /// table's first entry, or its last going backward — carrying on past
     /// the table if it holds none, which may leave the level deferred again,
@@ -383,7 +397,7 @@ impl<D: Disk> Level<D> {
         let user = InternalKey::decode(target)?.user_key;
         let i = crate::version::ending_below(self.metas(), user)?;
         if i == self.metas().len() {
-            self.iter = None;
+            self.unload();
             return Ok(());
         }
         // `>` and not `>=`. A table starting at the target has its first
@@ -413,7 +427,7 @@ impl<D: Disk> Level<D> {
         let user = InternalKey::decode(target)?.user_key;
         let i = crate::version::starting_below(self.metas(), user)?;
         if i == 0 {
-            self.iter = None;
+            self.unload();
             return Ok(());
         }
         if self.metas()[i - 1].largest_user_key()? < user {

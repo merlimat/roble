@@ -37,6 +37,7 @@
 //! and `seek_ge`/`next`/`prev` over a snapshot arrive with the table cache
 //! that can hold an open reader.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use roble_format::InternalKey;
@@ -45,7 +46,12 @@ use roble_format::rangedel::Tombstone;
 
 use crate::env::Fs;
 use crate::error::Result;
+use crate::memtable::Memtable;
+use crate::metrics::Metrics;
 use crate::open::Db;
+use crate::scan::Scan;
+use crate::table::OpenTable;
+use crate::version::Version;
 
 /// Which key a read is asking for, relative to the one it is given.
 ///
@@ -93,8 +99,9 @@ pub struct Found {
 /// reads in flight has two buffers.
 ///
 /// Hand the same one back on every call and a read in a steady state stops
-/// allocating. [`Db::get`] makes one per call, which is what a caller
-/// that wants its answer owned is paying for.
+/// allocating. [`Db::get`] and [`Snapshot::get`](crate::Snapshot::get) make
+/// one per call, which is what a caller that wants its answer owned is paying
+/// for.
 #[derive(Debug, Default)]
 pub struct GetBuf {
     key: Vec<u8>,
@@ -226,16 +233,17 @@ pub(crate) fn successor_into(user: &[u8], out: &mut Vec<u8>) {
 /// The value lives in the caller's buffer. Keeping it here meant one
 /// allocation per table that offered a candidate, including every one a later
 /// table's trailer then beat.
-struct Candidate {
+pub(crate) struct Candidate {
     trailer: u64,
     kind: Kind,
 }
 
-/// The sequence number of the newest of `tombstones` that covers `user`.
-fn covering_seq(tombstones: &[Tombstone], user: &[u8]) -> Option<u64> {
+/// The sequence number of the newest of `tombstones` that covers `user`,
+/// among those a read seeing nothing above `seq` sees.
+fn covering_seq(tombstones: &[Tombstone], user: &[u8], seq: u64) -> Option<u64> {
     tombstones
         .iter()
-        .filter(|t| t.start.as_slice() <= user && user < t.end.as_slice())
+        .filter(|t| t.seq_num <= seq && t.start.as_slice() <= user && user < t.end.as_slice())
         .map(|t| t.seq_num)
         .max()
 }
@@ -262,7 +270,89 @@ impl<F: Fs> Db<F> {
     /// its buffers have reached the sizes the data needs, a lookup in a steady
     /// state allocates nothing at all.
     pub async fn get_into(&self, key: &[u8], how: Comparison, buf: &mut GetBuf) -> Result<bool> {
-        let _timer = self.store.metrics.get.start();
+        self.read_into(key, how, buf).await
+    }
+}
+
+/// The store as it stands: its version and memtables as they are when a read
+/// begins.
+///
+/// Two of these are the store's own methods of the same name, which a call
+/// on a `Db` reaches before these: an inherent method is found before a
+/// trait's.
+impl<F: Fs> View<F> for Db<F> {
+    fn metrics(&self) -> &Rc<Metrics> {
+        &self.store.metrics
+    }
+
+    /// Every sequence number there is. The store as it stands keeps to no
+    /// instant, so whatever a memtable holds is the store's, and its point
+    /// lookup takes the first version a seek finds, as it always has.
+    fn seq(&self) -> u64 {
+        key::SEQ_NUM_MAX
+    }
+
+    fn version(&self) -> Rc<Version> {
+        Rc::clone(&self.version_set().version)
+    }
+
+    fn memtables_each(&self) -> impl Iterator<Item = Rc<RefCell<Memtable>>> {
+        Db::memtables_each(self)
+    }
+
+    /// The store's own, which also learns the table's count of entries the
+    /// first time it is opened.
+    async fn open_table(&self, file_num: u64) -> Result<Rc<OpenTable<F::Disk>>> {
+        Db::open_table(self, file_num).await
+    }
+
+    fn rebuild(
+        &self,
+        scan: &mut Scan<F>,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<()> {
+        self.rebuild_scan(scan, std::iter::empty(), lower, upper)
+    }
+}
+
+/// What a read looks in, and how far it sees: the store as it stands, or a
+/// [`crate::Snapshot`] of it.
+///
+/// A read is the same over either. What differs is where its sources come
+/// from — the version and memtables the store has when the read begins, or
+/// the ones the snapshot was made with — and what it may see of the
+/// memtables, which go on being written to after a snapshot is made. So the
+/// read is written once, as the provided methods below, and each of the two
+/// says only where its sources are.
+pub(crate) trait View<F: Fs> {
+    /// The store's handles, which time the read and count what it read.
+    fn metrics(&self) -> &Rc<Metrics>;
+
+    /// The highest sequence number a point lookup sees: a version or a
+    /// tombstone above it was written after the instant the read keeps to.
+    fn seq(&self) -> u64;
+
+    /// The version whose tables the read looks in.
+    fn version(&self) -> Rc<Version>;
+
+    /// The memtables it looks in beside them: the one writes go to, and the
+    /// one a flush is writing out if there is one.
+    fn memtables_each(&self) -> impl Iterator<Item = Rc<RefCell<Memtable>>>;
+
+    /// One of the version's tables, open.
+    async fn open_table(&self, file_num: u64) -> Result<Rc<OpenTable<F::Disk>>>;
+
+    /// Makes `scan` a scan of the same sources at the same instant, bounded
+    /// by `lower` (included) and `upper` (excluded), in the allocations it
+    /// already has (`Scan::rebuild`).
+    fn rebuild(&self, scan: &mut Scan<F>, lower: Option<&[u8]>, upper: Option<&[u8]>)
+    -> Result<()>;
+
+    /// [`Db::get_into`] and [`crate::Snapshot::get_into`], whose contract
+    /// this keeps.
+    async fn read_into(&self, key: &[u8], how: Comparison, buf: &mut GetBuf) -> Result<bool> {
+        let _timer = self.metrics().get.start();
         buf.key.clear();
         buf.value.clear();
         let result = match how {
@@ -272,14 +362,13 @@ impl<F: Fs> Db<F> {
             Comparison::Equal => self.equal(key, buf).await,
             _ => self.positioned(key, how, buf).await,
         };
-        let found = self.store.metrics.read_errors.saw(result)?;
+        let found = self.metrics().read_errors.saw(result)?;
         if found {
-            self.store
-                .metrics
+            self.metrics()
                 .read_bytes
                 .add((buf.key.len() + buf.value.len()) as u64);
         } else {
-            // One place for the "empty on false" half of the contract above,
+            // One place for the "empty on false" half of the contract,
             // rather than every path that can decide there is no answer.
             buf.key.clear();
             buf.value.clear();
@@ -298,7 +387,7 @@ impl<F: Fs> Db<F> {
         // `Rc` taken and given back, and nothing allocated: what the sweep
         // reads is the note the compaction makes when it replaces a version
         // something holds (`crate::obsolete::Pinned`), not one made here.
-        let version = Rc::clone(&self.version_set().version);
+        let version = self.version();
         // The tables whose range holds the key, which `newest_for` narrows
         // further: by sequence number, and by filter once it has taken a
         // table's range tombstones, since a filter is built from point keys
@@ -373,10 +462,10 @@ impl<F: Fs> Db<F> {
 
         // Through the scan the buffer keeps, rebuilt in its own allocations
         // and parked again however the seek went, so that it never holds the
-        // store between two lookups.
-        let scan = scan.get::<F>(&self.store.metrics);
+        // store, or a snapshot of it, between two lookups.
+        let scan = scan.get::<F>(self.metrics());
         let found = async {
-            self.rebuild_scan(scan, std::iter::empty(), lower, upper)?;
+            self.rebuild(scan, lower, upper)?;
             match (lower, upper) {
                 (Some(lower), None) => scan.seek_ge(lower).await?,
                 (None, Some(upper)) => scan.seek_lt(upper).await?,
@@ -414,6 +503,7 @@ impl<F: Fs> Db<F> {
             ..
         } = buf;
         key::search_key_into(user, target);
+        let seq = self.seq();
         let mut best: Option<Candidate> = None;
         // The newest range tombstone seen so far that covers `user`. Every
         // version older than it is deleted, so a table holding nothing newer
@@ -430,14 +520,26 @@ impl<F: Fs> Db<F> {
         // by trailer either way: the order is what makes the skip possible,
         // not what makes the answer right. The same is true of a tombstone a
         // memtable holds: it is newer than every table, so it skips them all.
+        //
+        // **A snapshot's memtables go on being written to after it is made**,
+        // so the newest versions one holds may be above what the read sees,
+        // and so may a tombstone; neither is the read's business. Versions
+        // sort newest first, so the first at or below `seq` is the newest the
+        // read sees, and the ones above it are stepped past. The tables need
+        // no such step: a table written after the snapshot is not in its
+        // version, so none it reads holds anything above it. The store's own
+        // read sees everything, and takes the first version a seek finds.
         for held in self.memtables_each() {
             let memtable = held.borrow();
-            covered = covered.max(covering_seq(memtable.tombstones(), user));
+            covered = covered.max(covering_seq(memtable.tombstones(), user, seq));
             let mut cursor = memtable.cursor();
             cursor.seek_ge(&memtable, target)?;
-            if cursor.is_valid() {
+            while cursor.is_valid() {
                 let k = InternalKey::decode(cursor.key(&memtable))?;
-                if k.user_key == user {
+                if k.user_key != user {
+                    break;
+                }
+                if k.seq_num <= seq {
                     let candidate = Candidate {
                         trailer: (k.seq_num << 8) | k.kind.to_byte() as u64,
                         kind: k.kind,
@@ -449,7 +551,9 @@ impl<F: Fs> Db<F> {
                         value.extend_from_slice(cursor.value(&memtable));
                         best = Some(candidate);
                     }
+                    break;
                 }
+                cursor.next(&memtable);
             }
         }
 
@@ -494,7 +598,7 @@ impl<F: Fs> Db<F> {
             // From the tombstones an open table already holds, and before its
             // filter: a filter is built from point keys, and a tombstone is
             // not one.
-            covered = covered.max(covering_seq(&table.tombstones, user));
+            covered = covered.max(covering_seq(&table.tombstones, user, seq));
             if too_old(covered, &best) {
                 continue;
             }

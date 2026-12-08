@@ -148,7 +148,18 @@ async fn a_warm_point_lookup_allocates_nothing() {
     );
 }
 
-/// A warm `floor` or `ceiling` through a kept `GetBuf` allocates nothing
+/// Every key, the key after it, and keys below and above them all: probes
+/// that land on a key, between two, and past either end.
+fn probes_around(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut probes = vec![Vec::new(), vec![0xff; 8]];
+    for key in keys {
+        probes.push(key.clone());
+        probes.push([key.as_slice(), b"!"].concat());
+    }
+    probes
+}
+
+/// A warm ordered comparison through a kept `GetBuf` allocates nothing
 /// either.
 ///
 /// The four ordered comparisons are a scan positioned once and read, and a
@@ -158,9 +169,16 @@ async fn a_warm_point_lookup_allocates_nothing() {
 /// one scan parked between calls and rebuilds it in its own allocations, so
 /// once the first few calls have grown every buffer to the size the data
 /// needs there is nothing left to ask the allocator for — this is what says
-/// so. Both directions, because a backward seek and a forward one reach
-/// their answer through different code, and on keys either side of every
-/// stored one, so a probe lands on a key and between two.
+/// so. All four, because a backward seek and a forward one reach their
+/// answer through different code, and on keys either side of every stored
+/// one and past both ends, so a probe lands on a key, between two, and on
+/// nothing.
+///
+/// A `lower` among these steps back past a range deletion the fixture
+/// holds, which seeks a level again to where it has no table; the level let
+/// the cursor of the table it had been on go with its iterator, and the next
+/// scan built itself a new one: nine allocations a round of these probes,
+/// which this test missed while it asked for `floor` and `ceiling` alone.
 #[compio::test]
 async fn a_warm_ordered_lookup_allocates_nothing() {
     let (_tmp, dir) = fixture("db-reads");
@@ -168,20 +186,25 @@ async fn a_warm_ordered_lookup_allocates_nothing() {
         .await
         .expect("open the database Go wrote");
 
-    let mut probes = Vec::new();
+    let mut keys = Vec::new();
     {
         let mut scan = db.range(..).expect("scan");
         scan.first().await.expect("first");
-        while scan.is_valid() && probes.len() < 64 {
-            probes.push(scan.key().to_vec());
-            probes.push([scan.key(), b"!"].concat());
+        while scan.is_valid() && keys.len() < 32 {
+            keys.push(scan.key().to_vec());
             scan.next().await.expect("next");
         }
     }
-    assert!(probes.len() > 2, "the fixture should hold keys to probe");
+    assert!(keys.len() > 1, "the fixture should hold keys to probe");
+    let probes = probes_around(&keys);
 
     let mut buf = GetBuf::new();
-    let comparisons = [Comparison::Floor, Comparison::Ceiling];
+    let comparisons = [
+        Comparison::Floor,
+        Comparison::Ceiling,
+        Comparison::Lower,
+        Comparison::Higher,
+    ];
     // Warm, as the point lookup above is: every buffer grown, every table
     // open, every block cached.
     for _ in 0..20 {
@@ -206,8 +229,126 @@ async fn a_warm_ordered_lookup_allocates_nothing() {
     assert_eq!(
         made,
         0,
-        "{lookups} warm floors and ceilings allocated {made} times, {:.3} each",
+        "{lookups} warm ordered lookups allocated {made} times, {:.3} each",
         made as f64 / lookups as f64
+    );
+}
+
+/// A store holding the fixture, and a snapshot of it whose memtable goes on
+/// being written to: the keys the snapshot reads in the fixture's tables and
+/// in its own memtable, and the snapshot.
+///
+/// Its own keys in the memtable are rewritten after it and every other one
+/// deleted, and the fixture's keys rewritten and most of them range-deleted,
+/// so its lookups have versions and tombstones to pass over that they must
+/// not see.
+async fn shared_snapshot(dir: &Path) -> (roble::Db, Vec<Vec<u8>>, roble::Snapshot) {
+    let db = roble::open_with(
+        &roble::DefaultEnv,
+        dir,
+        // Nothing merged in the background while the reads are counted.
+        roble::Options::new().disable_automatic_compactions(true),
+    )
+    .await
+    .expect("open the database Go wrote");
+
+    let mut keys = Vec::new();
+    {
+        let mut scan = db.range(..).expect("scan");
+        scan.first().await.expect("first");
+        while scan.is_valid() && keys.len() < 32 {
+            keys.push(scan.key().to_vec());
+            scan.next().await.expect("next");
+        }
+    }
+    assert!(keys.len() > 2, "the fixture should hold keys to probe");
+    let own: Vec<Vec<u8>> = (0..8).map(|i| format!("m{i}").into_bytes()).collect();
+
+    let mut batch = roble_format::batch::Batch::new();
+    for key in &own {
+        batch.put(key, b"before").expect("put");
+    }
+    db.write_raw(&mut batch, false).await.expect("write");
+
+    let snap = db.snapshot().expect("snapshot");
+
+    batch.clear();
+    for key in keys.iter().chain(&own) {
+        batch.put(key, b"after").expect("put");
+    }
+    for key in own.iter().step_by(2) {
+        batch.delete(key).expect("delete");
+    }
+    batch
+        .delete_range(&keys[1], &keys[keys.len() - 1])
+        .expect("delete range");
+    db.write_raw(&mut batch, false).await.expect("write");
+
+    keys.extend(own);
+    (db, keys, snap)
+}
+
+/// A warm `get_into` through a snapshot allocates nothing either, under
+/// every comparison, whether it finds a key or not.
+///
+/// A snapshot's read is the store's, at the snapshot's sequence number, so
+/// this is the two tests above again with what only a snapshot meets: a
+/// memtable written to after it, whose newer versions and tombstones its
+/// lookups pass over. Its `get` allocated for that — the key it sought, a
+/// copy of every memtable version it stepped over, the list of tables to
+/// search and an iterator for each, and a scan for each ordered comparison:
+/// some ten allocations for a key it found and three or four for one it did
+/// not, twenty to thirty-six for an ordered comparison that found one.
+#[compio::test]
+async fn a_warm_snapshot_lookup_allocates_nothing() {
+    let (_tmp, dir) = fixture("db-reads");
+    let (_db, keys, snap) = shared_snapshot(&dir).await;
+    let probes = probes_around(&keys);
+    let comparisons = [
+        Comparison::Equal,
+        Comparison::Floor,
+        Comparison::Ceiling,
+        Comparison::Lower,
+        Comparison::Higher,
+    ];
+
+    let mut buf = GetBuf::new();
+    // Warm, as the lookups above are: every buffer grown, every table open,
+    // every block cached.
+    for _ in 0..20 {
+        for probe in &probes {
+            for how in comparisons {
+                snap.get_into(probe, how, &mut buf).await.expect("get_into");
+            }
+        }
+    }
+
+    const ROUNDS: u64 = 20;
+    let (mut found, mut missed) = ([0u64; 5], [0u64; 5]);
+    let before = allocs();
+    for _ in 0..ROUNDS {
+        for probe in &probes {
+            for (i, how) in comparisons.into_iter().enumerate() {
+                if snap.get_into(probe, how, &mut buf).await.expect("get_into") {
+                    found[i] += 1;
+                } else {
+                    missed[i] += 1;
+                }
+            }
+        }
+    }
+    let made = allocs() - before;
+    let lookups = ROUNDS * probes.len() as u64 * comparisons.len() as u64;
+    assert_eq!(
+        made,
+        0,
+        "{lookups} warm lookups through a snapshot allocated {made} times, {:.3} each",
+        made as f64 / lookups as f64
+    );
+    assert!(
+        found.iter().chain(&missed).all(|&n| n > 0),
+        "each of {comparisons:?} should have found a key and missed one: found {found:?}, \
+         missed {missed:?}"
     );
 }
 
