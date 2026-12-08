@@ -560,6 +560,14 @@ impl Cursor {
         }
     }
 
+    /// Puts the cursor on no entry, as a new one is, keeping the buffers it
+    /// has grown: for a caller that wants it positioned nowhere and has no
+    /// block to position it in, or no use for one.
+    pub fn invalidate(&mut self) {
+        self.forget();
+        self.valid = false;
+    }
+
     /// Positions on the first entry.
     pub fn first(&mut self, block: &Block<'_>) -> Result<()> {
         self.forget();
@@ -882,6 +890,12 @@ impl DataCursor {
     #[inline]
     pub fn is_valid(&self) -> bool {
         self.inner.is_valid()
+    }
+
+    /// Puts the cursor on no entry, keeping its buffers
+    /// ([`Cursor::invalidate`]).
+    pub fn invalidate(&mut self) {
+        self.inner.invalidate();
     }
 
     /// The current entry's encoded internal key.
@@ -1570,6 +1584,28 @@ mod tests {
             c.prev(&block_b).expect("prev");
             assert_eq!(c.key(), &b[18][..], "after {how}");
         }
+    }
+
+    #[test]
+    fn an_invalidated_cursor_is_on_no_entry_and_places_itself_afresh() {
+        // Invalidated on the last entry, with the rest of its interval kept
+        // behind it: it is on nothing, a step either way stays on nothing,
+        // and a seek places it as it would a new one, its step back included.
+        let keys = numbered(20);
+        let bytes = build(&keys, 4, false);
+        let block = Block::new(&bytes).expect("block");
+        let mut c = Cursor::new();
+        c.last(&block).expect("last");
+        c.invalidate();
+        assert!(!c.is_valid(), "invalidated");
+        c.next(&block).expect("next");
+        assert!(!c.is_valid(), "next");
+        c.prev(&block).expect("prev");
+        assert!(!c.is_valid(), "prev");
+        c.seek_ge(&block, &keys[10]).expect("seek_ge");
+        assert_eq!(c.key(), &keys[10][..], "seek_ge");
+        c.prev(&block).expect("prev");
+        assert_eq!(c.key(), &keys[9][..], "a step back after the seek");
     }
 
     #[test]

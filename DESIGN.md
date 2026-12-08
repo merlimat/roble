@@ -941,7 +941,15 @@ past a range deletion to where it has no table, it let the block cursor of
 the table it had been on go with that table's iterator, and the next rebuild
 warmed a fresh one, buffers and all — nine allocations a round of the test's
 probes, through a `lower`, which the test did not ask for then. A level on
-no table now keeps the cursor for the next table it opens.
+no table now keeps the cursor for the next table it opens. A table's
+iterator let its cursor go twice more, each time to be on no entry. A seek
+past its last block, which is where one lands between the table's last
+point key and the end of a range deletion past it, put a new cursor in
+place of its own; and an iterator built over a table holding nothing but a
+range deletion took a new one in place of the one it was handed, which the
+level carried on to the next table it opened. Both now put the cursor they
+have on no entry and keep it, and the test probes a store with each kind of
+table: 70 allocations a round apiece without that.
 ### `delete_range(start..end)`
 
 A range tombstone, written to the memtable's range-deletion skiplist and then to

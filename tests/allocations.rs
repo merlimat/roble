@@ -234,6 +234,170 @@ async fn a_warm_ordered_lookup_allocates_nothing() {
     );
 }
 
+/// An empty store of its own in `dir`, which nothing compacts while it is
+/// counted.
+async fn store_in(dir: &Path) -> roble::Db {
+    roble::open_with(
+        &roble::DefaultEnv,
+        dir,
+        roble::Options::new()
+            .create_if_missing(true)
+            .disable_automatic_compactions(true),
+    )
+    .await
+    .expect("open")
+}
+
+/// Writes `keys` with `value`, flushes them into a table and compacts it
+/// down to `level`.
+async fn table_at(db: &roble::Db, keys: &[Vec<u8>], value: &[u8], level: u32) {
+    let mut batch = roble_format::batch::Batch::new();
+    for key in keys {
+        batch.put(key, value).expect("put");
+    }
+    db.write_raw(&mut batch, true).await.expect("write");
+    let mut tables = vec![db.flush().await.expect("flush").expect("a table")];
+    for from in 0..level {
+        tables = db.compact(from, &tables).await.expect("compact");
+    }
+}
+
+/// How many times the four ordered comparisons of every probe allocate
+/// over twenty rounds through one kept `GetBuf`, after twenty more to warm
+/// it, as `a_warm_ordered_lookup_allocates_nothing` counts them; and how
+/// many lookups that was.
+async fn warm_ordered_lookups(db: &roble::Db, probes: &[Vec<u8>]) -> (u64, u64) {
+    const ROUNDS: u64 = 20;
+    let comparisons = [
+        Comparison::Floor,
+        Comparison::Ceiling,
+        Comparison::Lower,
+        Comparison::Higher,
+    ];
+    let mut buf = GetBuf::new();
+    for _ in 0..ROUNDS {
+        for probe in probes {
+            for how in comparisons {
+                db.get_into(probe, how, &mut buf).await.expect("get_into");
+            }
+        }
+    }
+    let before = allocs();
+    for _ in 0..ROUNDS {
+        for probe in probes {
+            for how in comparisons {
+                db.get_into(probe, how, &mut buf).await.expect("get_into");
+            }
+        }
+    }
+    (
+        allocs() - before,
+        ROUNDS * probes.len() as u64 * comparisons.len() as u64,
+    )
+}
+
+/// A warm ordered lookup that seeks into a table past its last point key
+/// allocates nothing.
+///
+/// A table's bounds reach past its last point key when a range deletion in
+/// it ends past that key, so a seek forward to a key between the two lands
+/// in the table, and past the separator of every block in it. The table's
+/// iterator put a new block cursor in place of the one it was built on, to
+/// be on no entry, and dropped the one the scan had kept: the next scan
+/// rebuilt out of this one was built on the new cursor and grew its buffers
+/// again.
+///
+/// The table stays in L0, where nothing compacts it and its deletion, which
+/// has nothing under it to hide, is not dropped.
+#[compio::test]
+async fn a_warm_ordered_lookup_past_a_tables_last_point_key_allocates_nothing() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let db = store_in(&tmp.path().join("db")).await;
+    let mut keys: Vec<Vec<u8>> = (0..10).map(|i| format!("k{i:02}").into_bytes()).collect();
+    let mut batch = roble_format::batch::Batch::new();
+    for key in &keys {
+        batch.put(key, b"v").expect("put");
+    }
+    batch.delete_range(b"k10", b"k20").expect("delete range");
+    db.write_raw(&mut batch, true).await.expect("write");
+    db.flush().await.expect("flush").expect("a table");
+    let levels = db.levels().expect("levels");
+    let l0: Vec<(&[u8], &[u8])> = levels[0]
+        .tables
+        .iter()
+        .map(|t| (t.smallest.as_slice(), t.largest.as_slice()))
+        .collect();
+    assert_eq!(
+        l0,
+        [(b"k00".as_slice(), b"k20".as_slice())],
+        "L0 holds one table, whose deletion takes its bounds past its last point key"
+    );
+
+    // The deletion's bounds too, for probes inside it as well as before it.
+    keys.extend([b"k10".to_vec(), b"k20".to_vec()]);
+    let (made, lookups) = warm_ordered_lookups(&db, &probes_around(&keys)).await;
+    assert_eq!(
+        made,
+        0,
+        "{lookups} warm ordered lookups allocated {made} times, {:.3} each",
+        made as f64 / lookups as f64
+    );
+}
+
+/// A warm ordered lookup whose scan opens a table holding nothing but a
+/// range deletion allocates nothing.
+///
+/// Such a table has no data blocks. Its iterator was built on a new block
+/// cursor rather than the one the scan's level handed it, because
+/// positioning it never reaches the cursor, and a kept one would have
+/// stayed on the entry of the table it came from. The level then carried
+/// the new cursor on to the next table it opened, and the one it had kept
+/// was gone. The store is the one `tests/scan.rs` checks the answers of
+/// (`a_level_moving_onto_a_table_of_only_a_range_deletion_offers_nothing_from_the_one_it_left`):
+/// L1 starts with the deletion's table, and L2 holds a key under the
+/// deletion, so that compacting the deletion into L1 does not drop it.
+#[compio::test]
+async fn a_warm_ordered_lookup_through_a_table_of_only_a_range_deletion_allocates_nothing() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let db = store_in(&tmp.path().join("db")).await;
+    let keys: Vec<Vec<u8>> = (0..10).map(|i| format!("k{i:02}").into_bytes()).collect();
+    let mut under = vec![b"a5".to_vec()];
+    under.extend(keys.iter().cloned());
+    table_at(&db, &under, b"old", 2).await;
+    table_at(&db, &keys, b"new", 1).await;
+    let mut batch = roble_format::batch::Batch::new();
+    batch.delete_range(b"a", b"b").expect("delete range");
+    db.write_raw(&mut batch, true).await.expect("write");
+    let lone = db.flush().await.expect("flush").expect("a table");
+    db.compact(0, &[lone]).await.expect("compact into L1");
+    let levels = db.levels().expect("levels");
+    let l1: Vec<(&[u8], &[u8])> = levels[1]
+        .tables
+        .iter()
+        .map(|t| (t.smallest.as_slice(), t.largest.as_slice()))
+        .collect();
+    assert_eq!(
+        l1,
+        [
+            (b"a".as_slice(), b"b".as_slice()),
+            (b"k00".as_slice(), b"k09".as_slice())
+        ],
+        "L1 starts with the range deletion's table"
+    );
+
+    // The deletion's bounds and the key it hides too, for probes inside it
+    // and either side of it.
+    let mut probed = vec![b"a".to_vec(), b"b".to_vec()];
+    probed.extend(under);
+    let (made, lookups) = warm_ordered_lookups(&db, &probes_around(&probed)).await;
+    assert_eq!(
+        made,
+        0,
+        "{lookups} warm ordered lookups allocated {made} times, {:.3} each",
+        made as f64 / lookups as f64
+    );
+}
+
 /// A store holding the fixture, and a snapshot of it whose memtable goes on
 /// being written to: the keys the snapshot reads in the fixture's tables and
 /// in its own memtable, and the snapshot.
