@@ -177,8 +177,8 @@ fn probes_around(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// A `lower` among these steps back past a range deletion the fixture
 /// holds, which seeks a level again to where it has no table; the level let
 /// the cursor of the table it had been on go with its iterator, and the next
-/// scan built itself a new one. That was nine allocations a round of these
-/// probes, when the comparisons here were `floor` and `ceiling` alone.
+/// scan built itself a new one: nine allocations a round of these probes,
+/// which this test missed while it asked for `floor` and `ceiling` alone.
 #[compio::test]
 async fn a_warm_ordered_lookup_allocates_nothing() {
     let (_tmp, dir) = fixture("db-reads");

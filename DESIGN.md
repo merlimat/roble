@@ -936,7 +936,12 @@ its bounds, the key it seeks to, a block cursor a table it opens — and a
 in its own allocations, so once warm the four ordered comparisons allocate
 nothing, as `Equal` already did (`tests/allocations.rs`). Parked, it holds
 nothing of the store — no version, table or memtable — so keeping the buffer
-keeps no file from the sweep.
+keeps no file from the sweep. A level once kept less than that: sought again
+past a range deletion to where it has no table, it let the block cursor of
+the table it had been on go with that table's iterator, and the next rebuild
+warmed a fresh one, buffers and all — nine allocations a round of the test's
+probes, through a `lower`, which the test did not ask for then. A level on
+no table now keeps the cursor for the next table it opens.
 ### `delete_range(start..end)`
 
 A range tombstone, written to the memtable's range-deletion skiplist and then to
