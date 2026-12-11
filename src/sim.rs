@@ -306,11 +306,11 @@ impl SimFs {
 
     /// Drops everything not made durable, as a machine crash would.
     ///
-    /// Writes that no [`Disk::sync`] covered are lost, and names that no
-    /// [`Fs::sync_dir`] covered disappear — including, deliberately, files
-    /// whose contents were synced but whose name was not. Durable names
-    /// removed or renamed away since their directory was last synced come
-    /// back, with the bytes a sync made durable.
+    /// Writes that no [`Disk::sync`] or [`Disk::sync_data`] covered are lost,
+    /// and names that no [`Fs::sync_dir`] covered disappear — including,
+    /// deliberately, files whose contents were synced but whose name was
+    /// not. Durable names removed or renamed away since their directory was
+    /// last synced come back, with the bytes a sync made durable.
     pub fn crash(&self) {
         let mut state = self.state.borrow_mut();
         state.files.retain(|_, f| f.name_durable);
@@ -677,6 +677,11 @@ impl Disk for SimDisk {
             ))),
         }
     }
+
+    // No `sync_data`: the trait's default is this `sync`, which is right for
+    // a file with no timestamps to leave out. It makes the same bytes and
+    // length durable, and it is one operation, counted, failed and paused
+    // as a sync is.
 
     async fn set_len(&self, len: u64) -> Result<()> {
         self.fs.pause_if_next().await;
