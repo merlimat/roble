@@ -141,6 +141,30 @@ both!(set_len_cuts_a_file_and_grows_it_with_zeros, |fs, dir| {
     assert_eq!(read_file(fs, &path).await, b"records\0\0\0");
 });
 
+both!(
+    a_data_sync_is_accepted_and_the_bytes_read_back,
+    |fs, dir| {
+        // A log given its whole length when it is created, then written
+        // into and synced a record at a time with the data sync. Against a
+        // real file system this can only check that the sync succeeds and
+        // the bytes read back; what a crash keeps is `SimFs`'s to show,
+        // below.
+        let path = dir.join("000005.log");
+        let disk = fs.create(&path).await.expect("create");
+        disk.set_len(16).await.expect("preallocate");
+        disk.sync(Default::default()).await.expect("sync");
+        for (at, record) in [(0, b"one|"), (4, b"two|")] {
+            let (result, _) = disk
+                .write(WriteBuf::new(record.to_vec()), at, Default::default())
+                .await;
+            result.expect("write");
+            disk.sync_data(Default::default()).await.expect("sync data");
+        }
+        disk.close().await.expect("close");
+        assert_eq!(read_file(fs, &path).await, b"one|two|\0\0\0\0\0\0\0\0");
+    }
+);
+
 both!(any_byte_range_is_a_valid_request, |fs, dir| {
     // The contract direct I/O quietly broke: a footer is 53 bytes at the end of
     // the file, a metaindex a few dozen somewhere in the middle, and neither is
@@ -655,6 +679,45 @@ async fn a_crash_brings_back_a_name_removed_since_its_directory_was_synced() {
     );
 }
 
+/// What a data sync covers outlasts a crash, as what a sync covers does: the
+/// bytes written before it, and the file's length, whether a write grew it or
+/// a cut shortened it. What was written after it does not.
+#[compio::test]
+async fn a_crash_keeps_what_a_data_sync_covered() {
+    let fs = SimFs::new();
+    let dir = PathBuf::from("/db");
+    fs.mkdir_all(&dir).await.expect("mkdir");
+    // Created, synced and named before anything is written to it, so that
+    // what the crash keeps of its bytes is down to the data syncs alone.
+    let path = dir.join("000001.log");
+    let disk = fs.create(&path).await.expect("create");
+    disk.sync(()).await.expect("sync");
+    fs.sync_dir(&dir).await.expect("sync dir");
+
+    let (result, _) = disk
+        .write(WriteBuf::new(b"records, then stale bytes".to_vec()), 0, ())
+        .await;
+    result.expect("write");
+    disk.sync_data(()).await.expect("sync data");
+    assert_eq!(
+        fs.durable(&path).as_deref(),
+        Some(&b"records, then stale bytes"[..]),
+        "a data sync should make durable a write that grew the file"
+    );
+    disk.set_len(7).await.expect("cut");
+    disk.sync_data(()).await.expect("sync data");
+    let (result, _) = disk.write(WriteBuf::new(b", lost".to_vec()), 7, ()).await;
+    result.expect("write");
+
+    fs.crash();
+
+    assert_eq!(
+        fs.durable(&path).as_deref(),
+        Some(&b"records"[..]),
+        "a crash should keep the cut a data sync covered, and lose the write after it"
+    );
+}
+
 /// The failure injection §12 relies on: every operation of a scenario, failed
 /// one at a time, and never a panic.
 #[compio::test]
@@ -668,7 +731,7 @@ async fn any_single_operation_can_be_made_to_fail() {
         result?;
         disk.sync(()).await?;
         disk.set_len(4).await?;
-        disk.sync(()).await?;
+        disk.sync_data(()).await?;
         fs.sync_dir(&dir).await?;
         let reopened = fs.open(&path, Access::ReadOnly).await?;
         let (result, _) = reopened.read(ReadBuf::with_len(4), 0, ()).await;
@@ -696,6 +759,37 @@ async fn any_single_operation_can_be_made_to_fail() {
             Ok(()) => panic!("operation {n} of {total} was supposed to fail"),
         }
     }
+}
+
+/// A data sync is one operation, counted and failed as a sync is, so that a
+/// test failing each operation in turn reaches it; and one that failed has
+/// made nothing durable.
+#[compio::test]
+async fn a_data_sync_can_be_made_to_fail() {
+    let fs = SimFs::new();
+    let dir = PathBuf::from("/db");
+    fs.mkdir_all(&dir).await.expect("mkdir");
+    let path = dir.join("000001.log");
+    write_file(&fs, &path, b"synced").await;
+    fs.sync_dir(&dir).await.expect("sync dir");
+    let disk = fs.open(&path, Access::ReadWrite).await.expect("open");
+    let (result, _) = disk
+        .write(WriteBuf::new(b", then not".to_vec()), 6, ())
+        .await;
+    result.expect("write");
+
+    let before = fs.ops();
+    fs.fail_at(1);
+    assert!(
+        disk.sync_data(()).await.is_err(),
+        "the failure injected at the data sync should be returned"
+    );
+    assert_eq!(fs.ops(), before + 1, "a data sync should be one operation");
+    assert_eq!(
+        fs.durable(&path).as_deref(),
+        Some(&b"synced"[..]),
+        "a data sync that failed should have made nothing durable"
+    );
 }
 
 /// An operation a test asked to pause hands control back exactly once.

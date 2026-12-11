@@ -292,11 +292,33 @@ pub trait Disk: Sized + 'static {
         async { None }
     }
 
-    /// Makes every finished write durable, and the file's length.
+    /// Makes every finished write durable, and all of the file's metadata:
+    /// its length, and its timestamps too. This is `fsync`, where
+    /// [`Disk::sync_data`] is `fdatasync`.
     fn sync(&self, class: Self::Class) -> impl Future<Output = Result<()>>;
 
+    /// Makes every finished write durable, and the metadata that reading it
+    /// back needs: the file's length, a [`Disk::set_len`] included, and
+    /// which blocks hold its data. Not its timestamps: this is `fdatasync`,
+    /// where [`Disk::sync`] is `fsync`.
+    ///
+    /// For a file whose length does not change between syncs, such as a log
+    /// preallocated to its full size. Every write changes a file's
+    /// timestamps, so a [`Disk::sync`] always has metadata to write out,
+    /// which on a journaling filesystem is a commit of its journal. This one
+    /// has metadata to write only after a write that grew the file, or
+    /// filled space in it that held no data yet, and saves that commit on
+    /// every other sync.
+    ///
+    /// A disk that cannot tell the two apart syncs everything, as the
+    /// default does.
+    fn sync_data(&self, class: Self::Class) -> impl Future<Output = Result<()>> {
+        self.sync(class)
+    }
+
     /// Cuts the file to `len` bytes, or grows it with zeros to that length.
-    /// Like a write, durable once [`Disk::sync`] has returned.
+    /// Like a write, durable once [`Disk::sync`] or [`Disk::sync_data`] has
+    /// returned.
     ///
     /// What an open uses on the log it carries on writing to: whatever lies
     /// past the last whole record is cut away before anything is appended,

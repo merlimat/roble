@@ -2513,6 +2513,14 @@ answers the second with a new open of the same file advised
 `POSIX_FADV_SEQUENTIAL`. A disk with no use for them need not implement them
 (§8).
 
+And it has two syncs. `sync` is `fsync`: a file's writes, and all of its
+metadata. `sync_data` is `fdatasync`: the writes and what reading them back
+needs, the file's length and which blocks hold its data, but not the
+timestamps every write changes, so that a file whose length does not change
+between syncs, such as a preallocated log, is synced without a journal commit
+for them. A disk that cannot tell the two apart syncs everything, as the
+default does by calling `sync`. roble syncs its own files with `sync` alone.
+
 Two details settled while writing it. A read that cannot be filled whole fails
 with `UnexpectedEof` rather than coming back short: a partly filled buffer
 cannot be told from a corrupt block, and the difference decides whether to

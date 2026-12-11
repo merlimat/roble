@@ -253,6 +253,13 @@ impl Disk for FileDisk {
         Ok(self.file.sync_all().await?)
     }
 
+    // compio's is `fdatasync` on Linux, through io_uring or not. On macOS it
+    // is the same `fsync` as `sync`'s, and on Windows the same
+    // `FlushFileBuffers`.
+    async fn sync_data(&self, _class: ()) -> Result<()> {
+        Ok(self.file.sync_data().await?)
+    }
+
     async fn set_len(&self, len: u64) -> Result<()> {
         Ok(self.file.set_len(len).await?)
     }
