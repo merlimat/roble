@@ -115,6 +115,35 @@ both!(
     }
 );
 
+both!(
+    a_read_into_a_reused_buffer_reads_only_its_length,
+    |fs, dir| {
+        // A buffer handed back by an earlier read keeps its capacity: a shorter
+        // read into it must not fill that capacity, nor fail by reaching the end
+        // of the file with it.
+        let path = dir.join("reuse.sst");
+        write_file(fs, &path, b"0123456789").await;
+        let disk = fs.open(&path, Access::ReadOnly).await.expect("open");
+
+        let mut bytes = Vec::with_capacity(64);
+        bytes.resize(4, 0);
+        let (result, buf) = disk
+            .read(ReadBuf::from_vec(bytes), 2, Default::default())
+            .await;
+        result.expect("a read within the file");
+        assert_eq!(buf.as_slice(), b"2345");
+
+        let mut bytes = buf.into_vec();
+        bytes.clear();
+        bytes.resize(2, 0);
+        let (result, buf) = disk
+            .read(ReadBuf::from_vec(bytes), 8, Default::default())
+            .await;
+        result.expect("a read ending at the end");
+        assert_eq!(buf.as_slice(), b"89");
+    }
+);
+
 both!(a_write_at_an_offset_grows_the_file, |fs, dir| {
     let path = dir.join("grow.sst");
     let disk = fs.create(&path).await.expect("create");

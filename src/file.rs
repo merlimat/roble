@@ -34,6 +34,7 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 
+use compio::buf::{IntoInner, IoBuf};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 
@@ -216,15 +217,18 @@ impl Disk for FileDisk {
     }
 
     async fn read(&self, buf: ReadBuf, offset: u64, _class: ()) -> (Result<()>, ReadBuf) {
+        // compio fills a Vec up to its capacity, not its length: a buffer
+        // handed back by an earlier read, and reused for a shorter one, would
+        // read past the bytes asked for, and fail at the end of the file. The
+        // slice bounds the read to the buffer's length.
         let want = buf.len();
-        let result = self.file.read_exact_at(buf.into_vec(), offset).await;
-        match result {
-            compio::BufResult(Ok(()), bytes) => {
-                debug_assert_eq!(bytes.len(), want);
-                (Ok(()), ReadBuf::from_vec(bytes))
-            }
-            compio::BufResult(Err(e), bytes) => (Err(e.into()), ReadBuf::from_vec(bytes)),
-        }
+        let compio::BufResult(result, bytes) = self
+            .file
+            .read_exact_at(buf.into_vec().slice(..want), offset)
+            .await;
+        let bytes = bytes.into_inner();
+        debug_assert_eq!(bytes.len(), want);
+        (result.map_err(Into::into), ReadBuf::from_vec(bytes))
     }
 
     async fn write(&self, buf: WriteBuf, offset: u64, _class: ()) -> (Result<()>, WriteBuf) {
