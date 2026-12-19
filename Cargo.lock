@@ -529,7 +529,7 @@ dependencies = [
  "compio",
  "crc32c",
  "libc",
- "nanometer",
+ "nanometer 0.1.0",
  "opentelemetry",
 ]
 
@@ -982,6 +982,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanometer"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cec2fb10e70f47425f5fae2fb0ad0e1c8388557443021fe19486cb6f08d8e7cc"
+dependencies = [
+ "opentelemetry",
+ "quanta",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1248,7 +1258,7 @@ version = "0.0.0-dev"
 dependencies = [
  "compio",
  "libc",
- "nanometer",
+ "nanometer 0.2.0",
  "opentelemetry",
  "opentelemetry_sdk",
  "roble",
