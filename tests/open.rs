@@ -1045,6 +1045,27 @@ async fn the_lock_is_held_for_as_long_as_the_database_is_open() {
         .expect("the lock should be free once the database is dropped");
 }
 
+/// What `close` promises over dropping: the directory can be opened again as
+/// soon as it returns. On `FileFs` the lock is an open file, so this holds
+/// only if `close` waits for that file to be closed. Many rounds, since a
+/// close left to finish later loses the race only some of the time.
+#[compio::test]
+async fn a_closed_database_can_be_reopened_at_once() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let dir = tmp.path().join("db");
+    let options = roble::Options::new().create_if_missing(true);
+    let db = roble::open_with(&roble::DefaultEnv, &dir, options)
+        .await
+        .expect("create");
+    db.close().await.expect("close");
+    for round in 0..200 {
+        let db = roble::open(&roble::DefaultEnv, &dir)
+            .await
+            .unwrap_or_else(|e| panic!("reopen {round} after close: {e:?}"));
+        db.close().await.expect("close");
+    }
+}
+
 // What the markers and the MANIFEST are refused for, which until now only the
 // cases that reach the version replay had tests. These fire earlier: before
 // an edit has been looked at, and in two of them before the MANIFEST has been

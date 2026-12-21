@@ -207,6 +207,20 @@ pub trait Fs: Clone + 'static {
     ///
     /// Two owners of one database corrupt it, so this is not advisory.
     fn lock(&self, path: &Path) -> impl Future<Output = Result<Self::Lock>>;
+
+    /// Releases the lock, and returns once the next owner can take it.
+    ///
+    /// [`Db::close`](crate::Db::close) promises that the directory can be
+    /// opened again as soon as it returns, and dropping the lock does not
+    /// keep that promise where a close finishes after the drop: compio's
+    /// `File` is closed only once nothing holds it any more, and compio-sim
+    /// reports a dropped file closed when its driver next runs. An
+    /// implementation whose drop releases the lock at once has nothing to
+    /// wait for, which is what this default is.
+    fn unlock(&self, lock: Self::Lock) -> impl Future<Output = Result<()>> {
+        drop(lock);
+        std::future::ready(Ok(()))
+    }
 }
 
 /// One file of a database: a table, a log, a MANIFEST, a marker.

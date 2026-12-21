@@ -128,9 +128,10 @@ pub struct Db<F: Fs = crate::FileFs> {
 /// Behind an `Rc` so that the background tasks can hold it beyond any borrow
 /// of the caller's handle (`Env::spawn` takes a `'static` future).
 pub(crate) struct Store<F: Fs> {
-    // Held, not used: dropping it is what releases the directory. None for a
-    // store opened read-only, which takes no lock, and taken early by a
-    // handle dropped while nothing is in flight ([`Db`]'s `Drop`).
+    // Held, not used: dropping it, or [`Db::close`], is what releases the
+    // directory. None for a store opened read-only, which takes no lock, and
+    // taken early by a handle dropped while nothing is in flight ([`Db`]'s
+    // `Drop`).
     _lock: std::cell::RefCell<Option<F::Lock>>,
     /// How many background tasks are still running, and who is waiting for
     /// that to reach zero ([`Db::close`]).
@@ -1791,7 +1792,13 @@ impl<F: Fs> Db<F> {
     /// [`Db::flush`] wrote it out first.
     pub async fn close(self) -> Result<()> {
         self.wind_down().await;
-        Ok(())
+        // Released here rather than by the drop below, which would leave the
+        // file's close to finish after this returns.
+        let lock = self.store._lock.borrow_mut().take();
+        match lock {
+            Some(lock) => self.store.fs.unlock(lock).await,
+            None => Ok(()),
+        }
     }
 
     /// Stops the background tasks and waits until every one has ended.
