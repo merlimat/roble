@@ -187,15 +187,20 @@ impl Fs for FileFs {
             .open(path)
             .await?;
         take_lock(&file)?;
-        Ok(FileLock { _file: file })
+        Ok(FileLock { file })
+    }
+
+    async fn unlock(&self, lock: FileLock) -> Result<()> {
+        Ok(lock.file.close().await?)
     }
 }
 
-/// The database directory's lock, released by dropping it.
+/// The database directory's lock, released by dropping it, or by
+/// [`Fs::unlock`] for a caller that must know it is gone.
 #[derive(Debug)]
 pub struct FileLock {
     // Closing the file releases the lock, so holding it is the lock.
-    _file: File,
+    file: File,
 }
 
 /// One file of a database, read and written through the OS page cache.
