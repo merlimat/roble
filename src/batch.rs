@@ -165,11 +165,15 @@ impl<'a, F: Fs> IndexedBatch<'a, F> {
     }
 
     /// Deletes every key in `start..end`.
+    ///
+    /// A range that ends where it starts, or before, holds no key. The batch
+    /// takes it all the same, as Pebble's does, and it deletes nothing.
     pub fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<()> {
         self.reserve(start, Some(end.len()))?;
         let seq = self.next_seq();
         self.repr.delete_range(start, end)?;
-        self.index.borrow_mut().add_range(start, end, seq)
+        self.index.borrow_mut().add_range(start, end, seq);
+        Ok(())
     }
 
     /// How many entries it holds.

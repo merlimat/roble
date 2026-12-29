@@ -142,14 +142,11 @@ impl Batch {
     }
 
     /// `DeleteRange`: the value is the exclusive end key.
+    ///
+    /// A range that ends where it starts, or before, covers nothing, and is
+    /// written all the same. Pebble's batch takes one without looking, so a
+    /// batch that refused it would have no bytes to compare with a Go batch's.
     pub fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<()> {
-        if start >= end {
-            return Error::invalid_argument(format!(
-                "delete_range start {:?} is not below its end {:?}",
-                String::from_utf8_lossy(start),
-                String::from_utf8_lossy(end)
-            ));
-        }
         self.entry(Kind::RangeDelete, start, Some(end))
     }
 
@@ -544,20 +541,6 @@ mod tests {
             let err = seq_num_of(b.as_bytes()).expect_err("runs past the largest");
             assert!(matches!(err, Error::Corrupt(_)), "{seq}: {err:?}");
         }
-    }
-
-    /// A range whose start is not below its end is the caller's mistake, and
-    /// says so: `Corrupt` would send whoever reads it looking for damage on
-    /// disk that is not there.
-    #[test]
-    fn an_empty_or_inverted_range_is_an_invalid_argument() {
-        let mut b = Batch::new();
-        for (start, end) in [(&b"/a"[..], &b"/a"[..]), (b"/z", b"/a")] {
-            let err = b.delete_range(start, end).expect_err("refused");
-            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
-            assert!(err.to_string().starts_with("invalid argument: "), "{err}");
-        }
-        assert!(b.is_empty(), "and nothing was added");
     }
 
     /// An entry that fails to decode has no length to step over, so the

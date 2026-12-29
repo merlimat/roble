@@ -77,6 +77,13 @@ func programs() []program {
 			{kind: "set", key: "\xff\xfe\x00\x80", value: "\x00\xff\x7f\x80"},
 			{kind: "delete-range", key: "\x00", end: "\xff\xff"},
 		}},
+		// Ranges that end where they start, or before, which cover nothing.
+		// Pebble's batch takes them as they are.
+		{"empty_ranges", []op{
+			{kind: "delete-range", key: "/a", end: "/a"},
+			{kind: "delete-range", key: "/z", end: "/a"},
+			{kind: "delete-range", key: "/a", end: ""},
+		}},
 		{"many", nil},
 	}
 }

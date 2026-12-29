@@ -473,7 +473,12 @@ fn generate(seed: u64, segments: u64, ops: u64) {
                 }
                 76..=80 => {
                     let a = rng.below(KEYS);
-                    let b = a + 1 + rng.below(30);
+                    // One in ten ends where it starts or before, and deletes
+                    // nothing.
+                    let b = match rng.below(10) {
+                        0 => a.saturating_sub(rng.below(30)),
+                        _ => a + 1 + rng.below(30),
+                    };
                     let line = format!("delrange {} {}", key(a), key(b));
                     into_batch(&mut rng, batch, line)
                 }

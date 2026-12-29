@@ -60,11 +60,10 @@ pub enum Error {
     /// database has retired, cut or not finished writing; opening again reads
     /// the database as it is now (DESIGN.md §6, "Reading beside a writer").
     Stale(String),
-    /// The caller asked for something no database could do: a
-    /// [`delete_range`](crate::Db::delete_range) whose start is not below its
-    /// end, a batch past 2³² − 1 entries, a batch whose records could take
-    /// more of a memtable than one holds, or a step of a scan an error left on
-    /// no key ([`Scan`](crate::Scan)).
+    /// The caller asked for something no database could do: a batch past
+    /// 2³² − 1 entries, a batch whose records could take more of a memtable
+    /// than one holds, or a step of a scan an error left on no key
+    /// ([`Scan`](crate::Scan)).
     ///
     /// Nothing was read and nothing on disk is wrong, which is what sets it
     /// apart from [`Error::Format`] and [`Error::Corrupt`].

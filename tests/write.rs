@@ -647,25 +647,28 @@ async fn single_writes_on_the_store_read_back_as_a_model_would() {
 }
 
 #[compio::test]
-async fn an_empty_or_inverted_range_is_the_callers_mistake() {
-    // Not `Format`, which says a file could not be read, and not `Corrupt`:
-    // nothing was read, and nothing on disk is wrong.
+async fn a_range_that_covers_nothing_deletes_nothing() {
+    // One that ends where it starts, or before. Pebble's `DeleteRange` takes
+    // it, so the batch holds it as Pebble's does, and so does the log.
     let (env, dir) = load("db-simple").await;
     let db = roble::open(&env, &dir).await.expect("open");
-    let before = contents(&db).await;
-
-    let err = db
-        .delete_range(b"/z", b"/a")
-        .await
-        .expect_err("an inverted range");
-    assert!(matches!(err, roble::Error::InvalidArgument(_)), "{err:?}");
-    assert!(err.to_string().starts_with("invalid argument: "), "{err}");
+    let mut model = contents(&db).await;
+    db.delete_range(b"/z", b"/a").await.expect("reversed");
 
     let mut batch = db.indexed_batch();
-    let err = batch
-        .delete_range(b"/a", b"/a")
-        .expect_err("an empty range");
-    assert!(matches!(err, roble::Error::InvalidArgument(_)), "{err:?}");
+    batch.put(b"/new", b"1").expect("put");
+    batch.delete_range(b"/a", b"/a").expect("empty");
+    batch.delete_range(b"/a", b"").expect("reversed");
+    assert_eq!(batch.count(), 3, "the batch holds them");
+    model.insert(b"/new".to_vec(), b"1".to_vec());
+    let found = batch.get(b"/new", Comparison::Equal).await.expect("get");
+    assert_eq!(found.map(|f| f.value), Some(b"1".to_vec()));
+    batch.commit().await.expect("commit");
+    assert_eq!(contents(&db).await, model);
 
-    assert_eq!(contents(&db).await, before, "and nothing changed");
+    // What is left is the log, which the next open replays.
+    drop(db);
+    env.sim().crash();
+    let db = roble::open(&env, &dir).await.expect("reopen");
+    assert_eq!(contents(&db).await, model);
 }

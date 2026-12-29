@@ -991,6 +991,13 @@ records no sequence numbers to skip them by, and holds a memtable's worth. A
 point lookup of a deleted key stops at the tombstone in the same way, reading
 no block of the tables it makes too old (`get` above).
 
+**A range that ends where it starts, or before, deletes nothing, and is no
+error.** Pebble's `DeleteRange` takes one without looking, so a log Pebble wrote
+can hold one, and a Go batch has bytes for it that a roble batch has to match
+(`write` above). So the batch writes it, it takes its sequence number, and the
+memtable drops it, as Pebble does on reading its range deletions
+(`keyspan.Fragmenter.Add`). A table holds none, and its writer refuses one.
+
 ### Iterators
 
 Forward and reverse, bounded, over a snapshot. `seek_ge` / `seek_lt` /

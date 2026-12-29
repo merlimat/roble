@@ -480,6 +480,22 @@ fn puts_and_deletes_are_read_back_by_the_next_command() {
     assert_eq!(stdout(&out), "d\t4\n");
 }
 
+/// The store takes a range that holds no key, and deletes nothing. Typed at a
+/// prompt, its ends are the wrong way round.
+#[test]
+fn delete_range_refuses_a_range_that_holds_no_key() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let out = on(dir, &["put", "b", "1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    for (start, end) in [("c", "a"), ("b", "b")] {
+        let out = on(dir, &["delete-range", "-s", start, "-e", end]);
+        assert_eq!(out.status.code(), Some(2), "{start}..{end}");
+        let said = stderr(&out);
+        assert!(said.contains("--start is not below --end"), "{said}");
+    }
+}
+
 /// Keys and values are bytes: an escape in an argument is the byte it names,
 /// and a byte that is not text is printed escaped the same way.
 #[test]

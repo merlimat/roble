@@ -82,6 +82,13 @@ async fn run_async(dir: &Path, command: DbCommand) -> Result<ExitCode> {
             db.delete(&key).await.at(dir)?;
         }
         DbCommand::DeleteRange { start, end } => {
+            // The store takes such a range, as Pebble does, and deletes
+            // nothing. Typed at a prompt, it is a mistake.
+            if start >= end {
+                return Err(Error::Message(
+                    "delete-range: --start is not below --end".to_string(),
+                ));
+            }
             let db = open(dir, false).await?;
             db.delete_range(&start, &end).await.at(dir)?;
         }

@@ -491,44 +491,29 @@ fn a_truncated_batch_is_refused() {
     );
 }
 
-/// Builds a batch repr by hand with one range deletion, so the bounds can be
-/// anything — the format crate's `delete_range` will not build a bad one.
-fn hand_built_range(start: &[u8], end: &[u8]) -> Vec<u8> {
-    let mut repr = vec![0u8; 12];
-    repr[8..12].copy_from_slice(&1u32.to_le_bytes());
-    repr.push(Kind::RangeDelete.to_byte());
-    repr.push(start.len() as u8);
-    repr.extend_from_slice(start);
-    repr.push(end.len() as u8);
-    repr.extend_from_slice(end);
-    repr
+/// A batch repr with one range deletion.
+fn range_deletion(start: &[u8], end: &[u8]) -> Vec<u8> {
+    let mut b = Batch::new();
+    b.delete_range(start, end).expect("delete_range");
+    b.as_bytes().to_vec()
 }
 
 #[test]
-fn an_empty_range_deletion_is_dropped_rather_than_refused() {
-    // Pebble's DeleteRange(a, a) is legal and covers nothing, and roble
-    // applies batches that came out of Pebble's own WAL — so refusing one
-    // would mean refusing a database Pebble wrote.
-    let mut table = Memtable::new(1);
-    let next = table
-        .apply(&hand_built_range(b"m", b"m"), 5)
-        .expect("an empty range is not an error");
+fn a_range_deletion_that_covers_nothing_is_dropped_rather_than_refused() {
+    // Pebble's DeleteRange takes a range that ends where it starts, or
+    // before, and roble applies batches that came out of Pebble's own WAL —
+    // so refusing one would mean refusing a database Pebble wrote.
+    for end in [&b"m"[..], b"a", b""] {
+        let mut table = Memtable::new(1);
+        let next = table
+            .apply(&range_deletion(b"m", end), 5)
+            .expect("a range that covers nothing is not an error");
 
-    assert_eq!(next, 6, "it still consumed its sequence number");
-    assert!(
-        table.tombstones().is_empty(),
-        "a tombstone covering nothing has nothing to say"
-    );
-}
-
-#[test]
-fn a_reversed_range_deletion_is_refused() {
-    let mut table = Memtable::new(1);
-    match table.apply(&hand_built_range(b"m", b"a"), 1) {
-        Err(roble::Error::Corrupt(m)) => {
-            assert!(m.contains("ends before it starts"), "got: {m}")
-        }
-        other => panic!("expected Corrupt, got {other:?}"),
+        assert_eq!(next, 6, "it still consumed its sequence number");
+        assert!(
+            table.tombstones().is_empty(),
+            "a tombstone covering nothing has nothing to say"
+        );
     }
 }
 
@@ -537,7 +522,7 @@ fn the_arena_counts_a_tombstone_from_where_it_is_held() {
     let mut table = Memtable::new(1);
     let before = table.bytes();
     table
-        .apply(&hand_built_range(b"aaa", b"zzzz"), 1)
+        .apply(&range_deletion(b"aaa", b"zzzz"), 1)
         .expect("apply");
     assert_eq!(
         table.bytes() - before,

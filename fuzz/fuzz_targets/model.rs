@@ -343,10 +343,8 @@ async fn run(case: Case) {
                         }
                         Op::DeleteRange(a, b) => {
                             let (a, b) = (key(*a), key(*b));
-                            if a < b {
-                                batch.delete_range(&a, &b).expect("delete_range");
-                                next.retain(|k, _| !(*k >= a && *k < b));
-                            }
+                            batch.delete_range(&a, &b).expect("delete_range");
+                            next.retain(|k, _| !(*k >= a && *k < b));
                         }
                     }
                 }

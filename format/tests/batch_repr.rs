@@ -113,6 +113,11 @@ fn roble_batch(name: &str) -> Option<Batch> {
             b.put(b"\xff\xfe\x00\x80", b"\x00\xff\x7f\x80").unwrap();
             b.delete_range(b"\x00", b"\xff\xff").unwrap();
         }
+        "empty_ranges" => {
+            b.delete_range(b"/a", b"/a").unwrap();
+            b.delete_range(b"/z", b"/a").unwrap();
+            b.delete_range(b"/a", b"").unwrap();
+        }
         "many" => {
             for i in 0..200 {
                 let key = format!("/oxia/default/shard-0001/users/{i:08}");
@@ -147,7 +152,7 @@ fn robles_batch_repr_is_byte_identical_to_go_pebbles() {
         checked += 1;
     }
     assert_eq!(checked, go.len());
-    assert!(checked >= 9, "expected the fixture to cover more cases");
+    assert!(checked >= 10, "expected the fixture to cover more cases");
 }
 
 #[test]

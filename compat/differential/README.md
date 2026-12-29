@@ -12,7 +12,8 @@ and closes.
 A segment is a few hundred operations: puts over a 1000-key alphabet with
 values from one byte to past a 32 KiB log block, deletes, range deletions,
 flushes, full compactions, snapshots, batches, checkpoints, walks, held
-iterators and checks.
+iterators and checks. One range deletion in ten ends where it starts, or
+before, and deletes nothing.
 Both engines
 run with memtables and tables small enough that flushes and compactions keep
 happening, and Pebble with its own automatic compactions on, as Oxia

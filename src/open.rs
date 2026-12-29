@@ -1119,7 +1119,8 @@ impl<F: Fs> Db<F> {
         self.write(&mut batch).await
     }
 
-    /// Deletes every key in `start..end`, as [`Db::put`] writes.
+    /// Deletes every key in `start..end`, as [`Db::put`] writes. A range that
+    /// ends where it starts, or before, holds no key, and deletes nothing.
     pub async fn delete_range(&self, start: &[u8], end: &[u8]) -> Result<()> {
         let mut batch = roble_format::batch::Batch::new();
         batch.delete_range(start, end)?;

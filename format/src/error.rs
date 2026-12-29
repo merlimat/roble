@@ -46,9 +46,9 @@ pub enum Error {
     Unsupported(String),
     /// A structure was malformed.
     Corrupt(String),
-    /// The caller asked for something no input could make right: a range
-    /// whose start is not below its end, keys added out of order, a
-    /// sequence number past the largest one the format holds.
+    /// The caller asked for something no input could make right: a table's
+    /// range deletion whose start is not below its end, keys added out of
+    /// order, a sequence number past the largest one the format holds.
     ///
     /// Not [`Error::Corrupt`], which says the bytes are damaged: nothing
     /// here was read, and nothing on disk is wrong.

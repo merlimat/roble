@@ -201,10 +201,8 @@ async fn scenario(case: &Case, env: &SimEnv, dir: &Path, h: &mut History) -> rob
                         }
                         Op::DeleteRange(a, b) => {
                             let (a, b) = (key(*a), key(*b));
-                            if a < b {
-                                batch.delete_range(&a, &b)?;
-                                next.retain(|k, _| !(*k >= a && *k < b));
-                            }
+                            batch.delete_range(&a, &b)?;
+                            next.retain(|k, _| !(*k >= a && *k < b));
                         }
                     }
                 }
