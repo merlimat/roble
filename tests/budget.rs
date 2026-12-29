@@ -257,6 +257,58 @@ async fn a_budget_nothing_reaches_leaves_the_memtable_alone() {
 }
 
 #[compio::test]
+async fn a_store_with_no_budget_fills_a_memtable_past_a_megabyte() {
+    // Past its first megabyte a memtable's arena is grown to all its budget
+    // lets it hold (`crate::memtable`), and `u64::MAX` is how a caller asks
+    // for no budget. That size overflowed as it was worked out, and the
+    // process died of it: in a write, and then in every open after it, since
+    // the log already held the batch it died of.
+    //
+    // Three memtables, then, each made or filled in a place of its own: the
+    // one a store opens with, the one a flush leaves in front, and the one a
+    // reopen replays the log into.
+    let env = SimEnv::new();
+    let options = || {
+        Options::new()
+            .create_if_missing(true)
+            .memtable_size(u64::MAX)
+    };
+    let db = roble::open_with(&env, "/db", options())
+        .await
+        .expect("open");
+    let value = [b'v'; 1000];
+    let mut model = Model::new();
+    for flushed in 0..2 {
+        for i in flushed * 2000..(flushed + 1) * 2000 {
+            let mut batch = Batch::new();
+            batch.put(&key_at(i), &value).expect("put");
+            db.write_raw(&mut batch, true).await.expect("write");
+            model.insert(key_at(i), value.to_vec());
+        }
+        assert_eq!(
+            db.versions().version.table_count(),
+            flushed,
+            "no write should have decided to flush"
+        );
+        if flushed == 0 {
+            db.flush().await.expect("flush").expect("a table");
+        }
+    }
+    let waiting = db.unflushed_bytes();
+    db.close().await.expect("close");
+
+    let db = roble::open_with(&env, "/db", options())
+        .await
+        .expect("reopen");
+    assert_eq!(
+        db.unflushed_bytes(),
+        waiting,
+        "the log should have held what no table does"
+    );
+    assert_eq!(contents(&db).await, model, "and an answer changed");
+}
+
+#[compio::test]
 async fn the_room_is_made_before_the_batch_is_accepted() {
     // The ordering, and why it is worth a test of its own: a caller handed an
     // error has nothing of its batch in the store and can write the same

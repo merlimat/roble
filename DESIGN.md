@@ -1939,6 +1939,14 @@ it (§5), at the rate the records of its first megabyte paid for bookkeeping.
 The load's peak fell to 141–149 MiB, and YCSB C's in cache to 229 MiB, or 233
 with the pad (`bench/`).
 
+**A budget of 4 GiB or more gives the arena no size to go to.** Its offsets run
+out before a memtable holds that much (§6), and the largest such budget,
+`u64::MAX`, is how a caller turns the budget off. So it counts as none, and the
+arena grows as a `Vec` does all the way. It also does when the allocator
+refuses what a smaller budget comes to, as it may when that is more than the
+machine has: the memtable may never hold that much, so a refusal does not end
+the process.
+
 ### Where a warm scan step goes
 
 **On Linux, a scan step is CPU-bound, and what it costs is the work done in

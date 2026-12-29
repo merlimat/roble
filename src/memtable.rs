@@ -151,8 +151,9 @@ pub struct Memtable {
     rng: u64,
     /// What the store will let this memtable hold before it is written out,
     /// in keys and values, or zero for one that has no budget — a batch's
-    /// index. The arena grows to what that takes in one step rather than by
-    /// doubling ([`Memtable::make_room`]).
+    /// index, or a store's whose budget is more than an arena holds
+    /// ([`Memtable::with_budget`]). The arena grows to what that takes in one
+    /// step rather than by doubling ([`Memtable::make_room`]).
     budget: usize,
     /// The most what it has been given can take of the arena: the
     /// [`arena_bound`]s of the batches applied, summed. Pebble's
@@ -252,9 +253,14 @@ impl Memtable {
     /// line, took an 86 MiB allocation, and held 129 MiB for the copy — the
     /// largest single thing a store held at its peak in YCSB A, and a 64 MiB
     /// memtable kept in an 86 MiB one afterwards (`bench/`).
+    ///
+    /// A budget of [`ARENA_LIMIT`] or more counts as none. No memtable reaches
+    /// it, because its arena is full first, so it does not say how large the
+    /// arena will get. `u64::MAX`, which turns a store's budget off
+    /// ([`crate::Options::memtable_size`]), is one of them.
     pub fn with_budget(seed: u64, budget: usize) -> Self {
         Memtable {
-            budget,
+            budget: if budget < ARENA_LIMIT { budget } else { 0 },
             ..Self::new(seed)
         }
     }
@@ -268,6 +274,10 @@ impl Memtable {
     /// allowance, or records that change shape partway — the ordinary growth
     /// resumes: growing by exactly what each write needs would move it on
     /// every write.
+    ///
+    /// The ordinary growth carries on too if the allocator refuses that much,
+    /// as it may when the budget is more than the machine has. The memtable
+    /// may never hold that much, so a refusal is no reason to end the process.
     fn make_room(&mut self, more: usize) {
         let needed = self.arena.len() + more;
         if needed <= self.arena.capacity() || needed <= GROW_TO_BUDGET_PAST {
@@ -275,7 +285,7 @@ impl Memtable {
         }
         let whole = self.whole();
         if needed <= whole {
-            self.arena.reserve_exact(whole - self.arena.len());
+            let _ = self.arena.try_reserve_exact(whole - self.arena.len());
         }
     }
 
@@ -296,10 +306,14 @@ impl Memtable {
     /// the time it holds its budget, and the batch that crosses that line
     /// goes in whole (§5). Pages are resident only once written, so the part
     /// of this a memtable never reaches costs address space and nothing else.
+    ///
+    /// Never more than [`ARENA_LIMIT`], which is all an arena holds: a budget
+    /// of a few gigabytes comes to more once the bookkeeping is counted.
     fn whole(&self) -> usize {
-        let allowed = (self.budget + self.budget / FLUSH_RESERVE as usize) as u128;
+        let budget = self.budget as u128;
+        let allowed = budget + budget / FLUSH_RESERVE as u128;
         let whole = allowed * self.arena.len() as u128 / self.given.max(1) as u128;
-        whole.try_into().unwrap_or(usize::MAX)
+        whole.min(ARENA_LIMIT as u128) as usize
     }
 
     /// How many entries it holds.
@@ -894,6 +908,55 @@ mod tests {
                 "{key_len}+{value_len}: reserved {reserved} for {} of arena",
                 t.arena.len()
             );
+        }
+    }
+
+    #[test]
+    fn a_budget_no_memtable_reaches_is_none() {
+        // An arena is full before any of these is reached, so none of them
+        // says how large it will get. Grown to what they come to, it asked
+        // the allocator for more than an arena holds, or for a size that had
+        // overflowed.
+        for budget in [
+            ARENA_LIMIT,
+            8 << 30,
+            1 << 40,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let mut t = Memtable::with_budget(1, budget);
+            let mut none = Memtable::new(1);
+            for i in 0..3000u64 {
+                let k = key::encode(&i.to_be_bytes(), i, Kind::Set);
+                t.insert(&k, &[7; 1000]).expect("insert");
+                none.insert(&k, &[7; 1000]).expect("insert");
+                assert_eq!(
+                    t.arena.capacity(),
+                    none.arena.capacity(),
+                    "a budget of {budget}, {} records in",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_budget_of_gigabytes_reserves_no_more_than_an_arena_holds() {
+        // Small records, whose bookkeeping takes 3 GiB of keys and values
+        // past 4 GiB of arena, and the largest budget that counts as one. Both
+        // reserve all an arena holds, in pages nothing has written, and have
+        // done it by two megabytes: up to one the arena grows by doubling.
+        for (budget, value_len) in [(3 << 30, 8), (ARENA_LIMIT - 1, 1000)] {
+            let mut t = Memtable::with_budget(1, budget);
+            let value = vec![7u8; value_len];
+            let mut i = 0u64;
+            while t.arena.len() < 2 * GROW_TO_BUDGET_PAST {
+                let k = key::encode(format!("{i:016}").as_bytes(), i, Kind::Set);
+                t.insert(&k, &value).expect("insert");
+                i += 1;
+            }
+            assert_eq!(t.arena.capacity(), ARENA_LIMIT, "a budget of {budget}");
         }
     }
 
