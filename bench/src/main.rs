@@ -88,6 +88,7 @@ mod counting {
 #[global_allocator]
 static COUNTING: counting::Counting = counting::Counting;
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
@@ -173,7 +174,9 @@ Creates the store at DIR/<engine>, which must not exist yet.
                   insert over the latest distribution, E 95/5 scan and insert,
                   F 50/50 read and read-modify-write. D and F are YCSB's
                   definitions and not `pebble bench ycsb`'s, which has D on
-                  the default distribution and F as all inserts
+                  the default distribution and F as all inserts. N is Oxia's:
+                  A, with a notification stored in the batch of every update,
+                  in a log that sorts after all the records
   --delete-range LO:HI  range-delete records LO..HI of every shard, as
                   fractions of the records loaded (0.45:0.55), after settle and
                   before the read phases, so the tombstones are in a memtable.
@@ -369,7 +372,7 @@ async fn load<S: Store>(cfg: &Config, shards: &[S], out: Output) {
         for b in 0..cfg.batches {
             let at = Instant::now();
             store
-                .write_batch(cfg, s, b * cfg.records, cfg.records)
+                .write_batch(cfg, s, b * cfg.records, cfg.records, None)
                 .await;
             report.saw(at.elapsed());
             report.count += cfg.records as u64;
@@ -645,6 +648,13 @@ async fn ycsb<S: Store>(cfg: &Config, shards: &[S], out: Output) {
     let mut rng = Rng::new(cfg.seed ^ 0x7f4a_7c15);
     let mut keys: Vec<Keys> = (0..cfg.shards).map(|_| Keys::new(w.dist, total)).collect();
     let mut next_insert: Vec<usize> = vec![total; cfg.shards];
+    let mut offsets = vec![0u64; cfg.shards];
+    let mut notify = |s: usize| {
+        w.notifies.then(|| {
+            offsets[s] += 1;
+            offsets[s]
+        })
+    };
     let lengths = Lengths::parse(&cfg.scans);
     let mut key = Vec::new();
     let mut counts = [0u64; 5];
@@ -674,7 +684,7 @@ async fn ycsb<S: Store>(cfg: &Config, shards: &[S], out: Output) {
                 // The write half of a read-modify-write, which is the only
                 // thing separating F from a plain read.
                 if op == Op::Rmw {
-                    shards[s].write_batch(cfg, s, i, 1).await;
+                    shards[s].write_batch(cfg, s, i, 1, notify(s)).await;
                 }
             }
             // The value is the one this record already had, because
@@ -683,12 +693,12 @@ async fn ycsb<S: Store>(cfg: &Config, shards: &[S], out: Output) {
             // measured; no engine here deduplicates identical values.
             Op::Update => {
                 let i = keys[s].next(&mut rng);
-                shards[s].write_batch(cfg, s, i, 1).await;
+                shards[s].write_batch(cfg, s, i, 1, notify(s)).await;
             }
             Op::Insert => {
                 let i = next_insert[s];
                 next_insert[s] += 1;
-                shards[s].write_batch(cfg, s, i, 1).await;
+                shards[s].write_batch(cfg, s, i, 1, notify(s)).await;
                 // Only now, so that nothing reads the key before it is there.
                 keys[s].grow();
             }
@@ -754,7 +764,7 @@ async fn ycsb<S: Store>(cfg: &Config, shards: &[S], out: Output) {
         println!("  levels {}", level_shape(shards));
         if !w.pebble_agrees {
             println!(
-                "  note: `pebble bench ycsb` defines {} differently, so it has no row here",
+                "  note: `pebble bench ycsb` has no mix like {}, so it has no row here",
                 w.row
             );
         }
@@ -928,6 +938,29 @@ pub fn key_into(s: usize, i: usize, out: &mut Vec<u8>) {
     // the write nor the push grows the buffer.
     out.reserve(48);
     write!(out, "/shard-{s:04}/bucket-{bucket:02}/key-{i:010}").expect("writing to a Vec");
+}
+
+/// The notification of a write of `records` to shard `s`, as a key and a value:
+/// what Oxia stores in the batch of every write, for the clients that follow
+/// them.
+///
+/// The key is Oxia's, its own prefix and the write's offset in the shard's log
+/// in sixteen hex digits. `_` sorts after `/`, so the notifications are a log
+/// that grows past the last record, away from wherever the write's records
+/// are. The value has what Oxia's `NotificationBatch` has, the offset, a time,
+/// and the key and the version of each record, and is within a few bytes of its
+/// length.
+pub fn notification_for(offset: u64, s: usize, records: Range<usize>) -> (Vec<u8>, Vec<u8>) {
+    let key = format!("__oxia/notifications/{offset:016x}").into_bytes();
+    // A millisecond a write: a clock would make every run's bytes its own.
+    let mut value = [offset, 1_700_000_000_000 + offset]
+        .map(u64::to_le_bytes)
+        .concat();
+    for i in records {
+        value.extend_from_slice(&key_for(s, i));
+        value.extend_from_slice(&offset.to_le_bytes());
+    }
+    (key, value)
 }
 
 /// The value of record `i` in shard `s`: pseudo-random bytes.
@@ -1291,7 +1324,8 @@ impl Op {
     }
 }
 
-/// A YCSB workload: which operations, in what proportion, over which keys.
+/// A YCSB workload, or Oxia's: which operations, in what proportion, over
+/// which keys.
 pub struct Workload {
     row: &'static str,
     /// Operations and their percentages, which sum to 100.
@@ -1303,10 +1337,13 @@ pub struct Workload {
     /// Whether `pebble bench ycsb` defines this one the same way, and so
     /// whether a Pebble number belongs beside it.
     pebble_agrees: bool,
+    /// Whether every write stores a notification beside its record
+    /// ([`notification_for`]).
+    notifies: bool,
 }
 
 impl Workload {
-    /// YCSB's six, as the paper and the `workload*` files define them.
+    /// YCSB's six, as the paper and the `workload*` files define them, and N.
     ///
     /// **D and F are not Pebble's.** `cmd/pebble` has D on the default
     /// distribution with a `TODO(peter): default to skewed-latest`, and F as
@@ -1321,38 +1358,53 @@ impl Workload {
                 ops: &[(Op::Read, 50), (Op::Update, 50)],
                 dist: Dist::Zipf,
                 pebble_agrees: true,
+                notifies: false,
             },
             "B" | "b" => Workload {
                 row: "ycsb-B",
                 ops: &[(Op::Read, 95), (Op::Update, 5)],
                 dist: Dist::Zipf,
                 pebble_agrees: true,
+                notifies: false,
             },
             "C" | "c" => Workload {
                 row: "ycsb-C",
                 ops: &[(Op::Read, 100)],
                 dist: Dist::Zipf,
                 pebble_agrees: true,
+                notifies: false,
             },
             "D" | "d" => Workload {
                 row: "ycsb-D",
                 ops: &[(Op::Read, 95), (Op::Insert, 5)],
                 dist: Dist::Latest,
                 pebble_agrees: false,
+                notifies: false,
             },
             "E" | "e" => Workload {
                 row: "ycsb-E",
                 ops: &[(Op::Scan, 95), (Op::Insert, 5)],
                 dist: Dist::Zipf,
                 pebble_agrees: true,
+                notifies: false,
             },
             "F" | "f" => Workload {
                 row: "ycsb-F",
                 ops: &[(Op::Read, 50), (Op::Rmw, 50)],
                 dist: Dist::Zipf,
                 pebble_agrees: false,
+                notifies: false,
             },
-            other => fail(&format!("--workload takes A to F, not {other:?}")),
+            // Not YCSB's, and named so: A as Oxia would store it. Each of its
+            // flushes reaches from the records to the end of the notifications,
+            // which no YCSB mix makes one do.
+            "N" | "n" => Workload {
+                row: "oxia-N",
+                pebble_agrees: false,
+                notifies: true,
+                ..Workload::parse("A")
+            },
+            other => fail(&format!("--workload takes A to F or N, not {other:?}")),
         }
     }
 
@@ -2075,6 +2127,31 @@ mod tests {
                     Op::at(i).name()
                 );
             }
+        }
+    }
+
+    /// N is A with a notification beside each write, and no other mix has any.
+    #[test]
+    fn n_is_a_with_notifications() {
+        let (a, n) = (Workload::parse("A"), Workload::parse("N"));
+        assert_eq!((n.ops, n.dist), (a.ops, a.dist));
+        assert!(n.notifies && !n.pebble_agrees);
+        for letter in ["A", "B", "C", "D", "E", "F"] {
+            assert!(!Workload::parse(letter).notifies, "{letter}");
+        }
+    }
+
+    /// The notifications are a log past the last record, in the order of the
+    /// writes, and each names the records its write changed.
+    #[test]
+    fn notifications_sort_after_every_record_and_in_order() {
+        let (first, value) = notification_for(9, 3, 40..42);
+        let (next, _) = notification_for(10, 3, 0..1);
+        assert!(first < next, "offset 9 before offset 10");
+        assert!(first > key_for(9_999, 9_999_999_999), "after the records");
+        for i in [40, 41] {
+            let key = key_for(3, i);
+            assert!(value.windows(key.len()).any(|w| w == key), "record {i}");
         }
     }
 

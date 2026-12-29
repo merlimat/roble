@@ -2,8 +2,8 @@
 
 Compares roble with **RocksDB** and **encina** on the workload Oxia runs:
 small records, a store per shard, batches per write, point and ordered
-lookups, scans in both directions, short range scans, YCSB's six mixes and a
-checkpoint.
+lookups, scans in both directions, short range scans, YCSB's six mixes, one
+with Oxia's notifications, and a checkpoint.
 
 **The results are in [results/](results/README.md)**: each session's CSVs,
 charts drawn from them, and every number as a table, regenerated with
@@ -153,10 +153,10 @@ They always run in this order, whatever order `--phases` names them in.
   `cmd/pebble`'s `scan` does `SeekGE` and then steps a count. A bounded scan
   would let roble open only the tables the bounds reach (§5), so this is the
   pessimistic case for every engine alike.
-- **ycsb** — `--reads` operations drawn from one of YCSB's six mixes, chosen
-  by `--workload`. **This is the only phase that writes while it reads**, so
-  it is the only one where a flush or a compaction can land inside a
-  measurement — which is the state Oxia serves in and which every other phase
+- **ycsb** — `--reads` operations drawn from the mix `--workload` names, one of
+  YCSB's six or Oxia's N. **This is the only phase that writes while it
+  reads**, so it is the only one where a flush or a compaction can land inside
+  a measurement — which is the state Oxia serves in and which every other phase
   here avoids by construction. It runs last, and a `--reuse` of the directory
   afterwards will find more records than `--batches x --records` and fail the
   count checks: that is the phase having worked, not broken.
@@ -165,13 +165,13 @@ They always run in this order, whatever order `--phases` names them in.
 `run.sh` runs these phases — all but `get-cold`, whose question the second
 scenario now asks of every phase — with YCSB in a table of its own that has
 all six mixes, in one environment over two scenarios ("One core, 512 MiB",
-below). It used to add passes of its own: a large commit against a small one,
-the journal on against off, the reads at two cache sizes and then under a
-separate memory budget, each scan direction in a process of its own, and the
-layout. Those are gone from it. Each is still an invocation or two of the
-binary — `--phases load` at two `--records`, with and without `--no-wal`,
-`--cache-mb`, `--phases load,settle,scan-rev` on its own, `--layout` — and what
-they found is kept below, under "Reading the numbers".
+below), and then N over a smaller store. It used to add passes of its own: a
+large commit against a small one, the journal on against off, the reads at two
+cache sizes and then under a separate memory budget, each scan direction in a
+process of its own, and the layout. Those are gone from it. Each is still an
+invocation or two of the binary — `--phases load` at two `--records`, with and
+without `--no-wal`, `--cache-mb`, `--phases load,settle,scan-rev` on its own,
+`--layout` — and what they found is kept below, under "Reading the numbers".
 
 An engine that cannot do a phase prints a dash and the reason instead of a
 zero, because a zero reads as "it did this and it took no time". encina skips
@@ -298,10 +298,10 @@ With the default `zipf:1-1000` spec, 20,000 scans:
 
 ## The YCSB mixes
 
-`--workload` takes A to F. The proportions are YCSB's, from the paper and the
-`workload*` files, and the distribution is **the workload's** rather than
-`--distribution` — a YCSB workload drawing from somewhere else would not be
-that workload.
+`--workload` takes A to F, and N, which comes after them here. The proportions
+are YCSB's, from the paper and the `workload*` files, and the distribution is
+**the workload's** rather than `--distribution` — a YCSB workload drawing from
+somewhere else would not be that workload.
 
 | | operations | keys | `pebble bench ycsb` |
 | --- | --- | --- | --- |
@@ -318,6 +318,33 @@ F as 100% inserts, carrying a `TODO(peter): the real workload is
 read-modify-write`. Rather than quietly compare two different workloads, those
 two are run as YCSB defines them and the phase prints a note saying Pebble has
 no row beside it. A, B, C and E are the same thing on both sides.
+
+**N is Oxia's and not YCSB's**, so its row is `oxia-N`. It is A, with a
+notification stored in the batch of every update, as Oxia stores one with each
+write for the clients that follow them. The key is Oxia's,
+`__oxia/notifications/` and an offset that counts up, in sixteen hex digits.
+The value names the key and the version of each record written, in about as
+many bytes as Oxia's.
+
+It is there for where those keys lie. The records of the YCSB mixes go to all
+64 buckets alike, so every flush has something for nearly every table of L1.
+The notifications are a log past the last record: a flush then reaches over
+all of L1, and has nothing for the older notifications there. Whether a
+compaction out of L0 rewrites those is what N shows, and no YCSB mix can
+(DESIGN.md §9).
+
+**`run.sh` gives N a store of its own**: 140,000 records, about 20 MiB, and a
+memtable of 4 MiB, which Oxia runs, where the other mixes have 64. The reason
+for both is that L1 holds 64 MiB. The records of either scenario fill it by
+themselves, and a flush of 64 MiB is as large as all of it, so either would
+hide what a compaction does with old notifications. When roble began to leave
+them in place, N became 2.05x as fast over this store, for 0.49x the CPU an
+operation. Over the in-cache scenario's store it became 1.07x as fast, and past
+memory no faster, both with the 4 MiB memtable.
+
+The load stores no notifications. Two things of Oxia's are left out: the
+trimming of old notifications, since it keeps them for an hour by default and
+the mix runs for ten seconds, and the reads of the clients.
 
 **What a mix reports.** One row for the workload, as YCSB reports throughput,
 plus a per-operation line — because a 50/50 mix's own p50 is two distributions
@@ -784,7 +811,8 @@ load:
 | in-cache | 1,400,000 | about 200 MiB | the CPU path: once the scans have warmed the block cache, no read leaves the process |
 | beyond-memory | 6,000,000 | about 850 MiB | the miss path: more than the process may hold, cache and page cache together |
 
-Each prints every phase and YCSB A to F, and nothing else does.
+Each prints every phase and YCSB A to F. One table more has N, over a store of
+its own ("The YCSB mixes", above), and nothing else is run.
 
 **Swap is off because the VM has some.** Without `MemorySwapMax=0` a capped
 process pages its own memory out rather than being held to the cap, and the

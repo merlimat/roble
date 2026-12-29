@@ -42,6 +42,7 @@ PHASES = [
     "ycsb-D",
     "ycsb-E",
     "ycsb-F",
+    "oxia-N",
 ]
 
 # What each metric is called, which column of the line holds it, and how to

@@ -35,10 +35,13 @@
 #
 # Each scenario prints two tables, every phase and YCSB A to F, with each
 # engine's run in a process of its own and each YCSB mix over a store loaded
-# and settled for it alone. That is all this runs: the passes that compared
-# one setting against another — six cores, an uncapped cache, a separate
-# memory budget, the WAL, the batch size, each scan direction alone — are
-# gone, and the binary still does any of them run by hand.
+# and settled for it alone. One more table has Oxia's own mix, N, over a store
+# of 140,000 records, about 20 MiB, with the 4 MiB memtable Oxia runs: N asks
+# what an engine does with the old notifications in L1, and the records of
+# either scenario fill L1 by themselves. That is all this runs: the passes that
+# compared one setting against another — six cores, an uncapped cache, a
+# separate memory budget, the WAL, the batch size, each scan direction alone —
+# are gone, and the binary still does any of them run by hand.
 #
 #   ENGINES   which engines (roble rocksdb encina). RocksDB needs a C++
 #             toolchain and libclang; encina is fetched from git.
@@ -167,6 +170,26 @@ run() {
 # phase; and the default run's own YCSB mix is in the table that has all six.
 PHASES=load,settle,scan-rev,scan,get,floor,scan-short,checkpoint
 
+# One table of the ycsb phase, a row for each of the mixes `$2` names: each
+# engine's run of each over a store loaded and settled for it alone.
+mixes() {
+  local name="$1" which="$2"
+  shift 2
+  local lines="$out/$name-ycsb.tsv"
+  : > "$lines"
+  for engine in $ENGINES; do
+    for w in $which; do
+      # Only the mix's own row: each run loads and settles a store of its
+      # own, and a load row for each would say nothing the table of every
+      # phase does not.
+      run "$engine" "$out/$name-ycsb-$w-$engine" \
+        --phases load,settle,ycsb --workload "$w" "$@" \
+        | awk -F'\t' '$2 ~ /^(ycsb|oxia)-/ || $3 == "skipped"' >> "$lines"
+    done
+  done
+  python3 pivot.py --metrics rate,p50,p99 < "$lines"
+}
+
 scenario() {
   local name="$1" batches="$2"
   shift 2
@@ -190,20 +213,16 @@ scenario() {
   echo
   echo "=== $name: YCSB A to F, $what — $banner ==="
   echo
-  lines="$out/$name-ycsb.tsv"
-  : > "$lines"
-  for engine in $ENGINES; do
-    for w in A B C D E F; do
-      # Only the mix's own row: each run loads and settles a store of its
-      # own, and six load rows an engine would say nothing the table above
-      # does not.
-      run "$engine" "$out/$name-ycsb-$w-$engine" \
-        --phases load,settle,ycsb --workload "$w" "${common[@]}" \
-        | awk -F'\t' '$2 ~ /^ycsb-/ || $3 == "skipped"' >> "$lines"
-    done
-  done
-  python3 pivot.py --metrics rate,p50,p99 < "$lines"
+  mixes "$name" "A B C D E F" "${common[@]}"
 }
 
 scenario in-cache 140 "$@"
 scenario beyond-memory 600 "$@"
+
+what="140000 records, 4 MiB memtable"
+[ $# -eq 0 ] || what="with $*"
+echo
+echo "=== notifications: Oxia's N, $what — $banner ==="
+echo
+mixes notifications N --batches 14 --records 10000 --reads 1000 \
+  --memtable-mb 4 --cache-mb "$CACHE_MB" --no-wal "$@"

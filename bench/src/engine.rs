@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use roble_format::files as roble_files;
 
 use crate::report::Report;
-use crate::{Compression, Config, WalMode, fail, key_for, value_for};
+use crate::{Compression, Config, WalMode, fail, key_for, notification_for, value_for};
 
 /// One table of one level, as an engine describes its own.
 ///
@@ -63,8 +63,17 @@ pub trait Store: Sized {
     async fn open(cfg: &Config, dir: &Path) -> Vec<Self>;
 
     /// Writes records `from..from + count` of shard `shard` as one batch, and
-    /// commits it as `cfg.wal` says every write is made.
-    async fn write_batch(&self, cfg: &Config, shard: usize, from: usize, count: usize);
+    /// commits it as `cfg.wal` says every write is made. With `notify`, the
+    /// batch also stores the write's notification, at that offset
+    /// ([`notification_for`]).
+    async fn write_batch(
+        &self,
+        cfg: &Config,
+        shard: usize,
+        from: usize,
+        count: usize,
+        notify: Option<u64>,
+    );
 
     /// Deletes every key in `start..end` as one range deletion, and commits
     /// it as `cfg.wal` says.
@@ -284,7 +293,14 @@ impl Store for Roble {
         Self::open(cfg, dir).await
     }
 
-    async fn write_batch(&self, cfg: &Config, shard: usize, from: usize, count: usize) {
+    async fn write_batch(
+        &self,
+        cfg: &Config,
+        shard: usize,
+        from: usize,
+        count: usize,
+        notify: Option<u64>,
+    ) {
         // An *indexed* batch, which is the one Oxia uses: its `PebbleBatch`
         // reads back through itself before committing, so the repr measured
         // here is the one built under an index.
@@ -292,6 +308,12 @@ impl Store for Roble {
         for i in from..from + count {
             batch
                 .put(&key_for(shard, i), &value_for(cfg, shard, i))
+                .unwrap_or_else(|e| fail(&format!("put: {e}")));
+        }
+        if let Some(offset) = notify {
+            let (key, value) = notification_for(offset, shard, from..from + count);
+            batch
+                .put(&key, &value)
                 .unwrap_or_else(|e| fail(&format!("put: {e}")));
         }
         batch
@@ -489,7 +511,14 @@ impl Store for Encina {
         shards
     }
 
-    async fn write_batch(&self, cfg: &Config, shard: usize, from: usize, count: usize) {
+    async fn write_batch(
+        &self,
+        cfg: &Config,
+        shard: usize,
+        from: usize,
+        count: usize,
+        notify: Option<u64>,
+    ) {
         // encina's write is durable by itself: there is no sync flag to pass,
         // so a `--no-wal` run asks it for less than it gives. That is in its
         // favour on the load row and against it nowhere, which the README
@@ -497,6 +526,10 @@ impl Store for Encina {
         let mut batch = encina::WriteBatch::new();
         for i in from..from + count {
             batch.put(&key_for(shard, i), &value_for(cfg, shard, i));
+        }
+        if let Some(offset) = notify {
+            let (key, value) = notification_for(offset, shard, from..from + count);
+            batch.put(&key, &value);
         }
         self.db
             .write(&mut batch)
@@ -699,10 +732,21 @@ impl Store for Rocks {
         shards
     }
 
-    async fn write_batch(&self, cfg: &Config, shard: usize, from: usize, count: usize) {
+    async fn write_batch(
+        &self,
+        cfg: &Config,
+        shard: usize,
+        from: usize,
+        count: usize,
+        notify: Option<u64>,
+    ) {
         let mut batch = rocksdb::WriteBatch::default();
         for i in from..from + count {
             batch.put(key_for(shard, i), value_for(cfg, shard, i));
+        }
+        if let Some(offset) = notify {
+            let (key, value) = notification_for(offset, shard, from..from + count);
+            batch.put(key, value);
         }
         let write = write_options(cfg);
         self.db

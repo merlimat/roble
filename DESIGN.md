@@ -2188,6 +2188,12 @@ A store flushed little and often ends with far more. After 3,000 flushes of
 compaction adds a table past the last one, and a table is merged again only
 once L0 has something for it.
 
+How much it saves depends on how much of L1 is such tables. The bench's mix
+with notifications (N, in `bench/README.md`) became 2.05 times as fast over
+20 MiB of records, for half the CPU an operation, and 1.07 times over 200 MiB,
+which fill L1 by themselves. YCSB's mixes, whose writes go everywhere, run as
+they did.
+
 **Below L0 a compaction takes one table: the one whose overlap with the level
 below is the smallest share of its own size.** That overlap is what the merge
 reads and writes again besides the table, so this is the pick that moves a
@@ -2880,11 +2886,11 @@ in both directions.
   after its apply is caught at once with the log on. CI runs two seconds a
   pass; `ROBLE_STRESS_SECS` runs longer.
 - **Benchmarks** on Oxia's shape: small records, a store per shard, batches per
-  write, floor lookups, scans both ways, short range scans, YCSB's six mixes and
-  a checkpoint. `bench/` runs roble, encina and RocksDB, each engine in a process
-  of its own so the CPU time and the memory reported are its alone, and all
-  deriving their keys, values and lookup order from one seed with the same
-  generator.
+  write, floor lookups, scans both ways, short range scans, YCSB's six mixes,
+  one with Oxia's notifications, and a checkpoint. `bench/` runs roble, encina
+  and RocksDB, each engine in a process of its own so the CPU time and the
+  memory reported are its alone, and all deriving their keys, values and lookup
+  order from one seed with the same generator.
 
   **There is no Go Pebble row.** There was one, from a driver under
   `harness/bench` written to these phases and this key shape, and it has been
