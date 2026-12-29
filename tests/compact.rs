@@ -2862,7 +2862,7 @@ async fn a_range_deletion_up_to_an_l1_table_that_stays_ends_an_output_there() {
 }
 
 /// Range deletions between L1 tables that stay are written into outputs of
-/// their own, one for each gap, before the next key as well as past the last.
+/// their own, one for each gap, though the next key lies past all of them.
 #[compio::test]
 async fn range_deletions_between_l1_tables_that_stay_get_an_output_for_each_gap() {
     let l1 = l1_after(|batch| {
