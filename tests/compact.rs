@@ -2658,3 +2658,247 @@ async fn of_range_deletions_stacked_on_one_stretch_only_the_newest_goes_on() {
     );
     assert_eq!(contents(&db).await, Model::new());
 }
+
+/// A store that compacts only when told, whose L1 holds three tables of three
+/// keys each, `b1..b3`, `f1..f3` and `p1..p3`. The one table of L2 below them
+/// holds a key in each gap between them, so that a range deletion over a gap
+/// has something to hide and is not dropped as spent.
+async fn three_tables_in_l1(env: &SimEnv, dir: &Path) -> roble::Db<SimFs> {
+    let db = create_unscheduled(env, dir).await;
+    old_in_l2(&db, &["a0", "d5", "h5", "r5", "z0"]).await;
+    for prefix in ["b", "f", "p"] {
+        let mut batch = Batch::new();
+        for i in 1..=3 {
+            batch
+                .put(format!("{prefix}{i}").as_bytes(), b"v")
+                .expect("put");
+        }
+        let table = flush_batch(&db, &mut batch).await;
+        db.compact(0, &[table]).await.expect("compact into L1");
+    }
+    assert_eq!(level(&db, 1).len(), 3, "three tables in L1");
+    db
+}
+
+/// What L1 holds once `write` is flushed over [`three_tables_in_l1`] and
+/// compacted into it: each table's bounds, with `)` for one that ends at a
+/// range deletion's sentinel, and whether it is one of the three, in the file
+/// it was in.
+///
+/// Checked on the way: the compaction changes no answer, read either way and
+/// under every comparison, and nor does a reopen after a crash.
+async fn l1_after(write: impl FnOnce(&mut Batch)) -> Vec<String> {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = three_tables_in_l1(&env, &dir).await;
+    let three = level(&db, 1);
+    let mut batch = Batch::new();
+    write(&mut batch);
+    let table = flush_batch(&db, &mut batch).await;
+    let model = contents(&db).await;
+
+    db.compact(0, &[table]).await.expect("compact");
+    settled_as(&db, &model, "after the compaction").await;
+    let mut backward = Model::new();
+    let mut scan = db.range(..).expect("scan");
+    scan.last().await.expect("last");
+    while scan.is_valid() {
+        backward.insert(scan.key().to_vec(), scan.value().to_vec());
+        scan.prev().await.expect("prev");
+    }
+    assert_eq!(backward, model, "what a reverse scan reads");
+    let l1 = db
+        .versions()
+        .version
+        .level(1)
+        .iter()
+        .map(|t| {
+            format!(
+                "{}..{}{}{}",
+                t.smallest_user_key().expect("smallest").escape_ascii(),
+                t.largest_user_key().expect("largest").escape_ascii(),
+                if t.largest_is_exclusive().expect("bound") {
+                    ")"
+                } else {
+                    ""
+                },
+                if three.contains(&t.file_num) {
+                    " stayed"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+
+    drop(db);
+    env.sim().crash();
+    let db = open_unscheduled(&env, &dir).await;
+    settled_as(&db, &model, "after a crash and a reopen").await;
+    l1
+}
+
+/// A compaction out of L0 leaves a table of L1 where it is, unread, if no
+/// table of L0 has a key or a range deletion in its range, though each of
+/// them reaches past it on both sides; and no output spans it.
+#[compio::test]
+async fn an_l1_table_without_new_keys_stays_where_it_is_unread() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = three_tables_in_l1(&env, &dir).await;
+    let before = level(&db, 1);
+
+    let mut l0 = Vec::new();
+    for keys in [["b2", "h0"], ["c0", "p2"]] {
+        let mut batch = Batch::new();
+        for key in keys {
+            batch.put(key.as_bytes(), b"new").expect("put");
+        }
+        l0.push(flush_batch(&db, &mut batch).await);
+    }
+    let outputs = db.compact(0, &l0).await.expect("compact");
+
+    assert_eq!(outputs.len(), 2, "an output on each side of the second");
+    assert_eq!(level(&db, 1), [outputs[0], before[1], outputs[1]]);
+    // Every open of a table advises its disk.
+    let opened = |n: u64| {
+        env.sim()
+            .advised_random(&dir.join(roble_format::files::table_filename(n)))
+    };
+    assert!(opened(before[0]), "the first was read");
+    assert!(!opened(before[1]), "the second was not even opened");
+
+    let model: Model = [
+        ("a0", "old"),
+        ("b1", "v"),
+        ("b2", "new"),
+        ("b3", "v"),
+        ("c0", "new"),
+        ("d5", "old"),
+        ("f1", "v"),
+        ("f2", "v"),
+        ("f3", "v"),
+        ("h0", "new"),
+        ("h5", "old"),
+        ("p1", "v"),
+        ("p2", "new"),
+        ("p3", "v"),
+        ("r5", "old"),
+        ("z0", "old"),
+    ]
+    .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+    .into();
+    settled_as(&db, &model, "after the compaction").await;
+}
+
+/// A new key at either bound of an L1 table takes the table into the
+/// compaction, and one just outside does not.
+#[compio::test]
+async fn a_new_key_at_either_end_of_an_l1_table_takes_it() {
+    // Beside `key`, one new key on each side, so that L0 spans the table.
+    let with = async |key: &'static [u8]| {
+        l1_after(|batch| {
+            for k in [b"b2".as_slice(), key, b"p2"] {
+                batch.put(k, b"new").expect("put");
+            }
+        })
+        .await
+    };
+    assert_eq!(with(b"f0").await, ["b1..f0", "f1..f3 stayed", "p1..p3"]);
+    assert_eq!(with(b"f1").await, ["b1..p3"]);
+    assert_eq!(with(b"f3").await, ["b1..p3"]);
+    assert_eq!(
+        with(b"f3\0").await,
+        ["b1..b3", "f1..f3 stayed", "f3\\x00..p3"]
+    );
+}
+
+/// A range deletion takes an L1 table into the compaction if it covers any of
+/// its range, the last key included, whether or not L0 has a key there.
+#[compio::test]
+async fn a_range_deletion_over_part_of_an_l1_table_takes_it() {
+    let deleting = async |start: &'static [u8], end: &'static [u8]| {
+        l1_after(|batch| {
+            batch.put(b"b2", b"new").expect("put");
+            batch.delete_range(start, end).expect("delete range");
+            batch.put(b"p2", b"new").expect("put");
+        })
+        .await
+    };
+    assert_eq!(deleting(b"d0", b"f2").await, ["b1..p3"], "its first key");
+    assert_eq!(deleting(b"f11", b"f12").await, ["b1..p3"], "between two");
+    assert_eq!(deleting(b"f3", b"h9").await, ["b1..p3"], "its last key");
+}
+
+/// A range deletion that ends where an L1 table starts, or starts just past
+/// its last key, leaves the table in place. It is written into an output that
+/// ends at the sentinel where the table starts, though that output has no key.
+#[compio::test]
+async fn a_range_deletion_up_to_an_l1_table_that_stays_ends_an_output_there() {
+    let l1 = l1_after(|batch| {
+        batch.delete_range(b"d0", b"f1").expect("delete range");
+        batch.put(b"p2", b"new").expect("put");
+    })
+    .await;
+    assert_eq!(l1, ["b1..b3 stayed", "d0..f1)", "f1..f3 stayed", "p1..p3"]);
+
+    // The whole of a gap, from one table to the next.
+    let l1 = l1_after(|batch| {
+        batch.put(b"b2", b"new").expect("put");
+        batch.delete_range(b"f3\0", b"p1").expect("delete range");
+        batch.put(b"s0", b"new").expect("put");
+    })
+    .await;
+    assert_eq!(
+        l1,
+        [
+            "b1..b3",
+            "f1..f3 stayed",
+            "f3\\x00..p1)",
+            "p1..p3 stayed",
+            "s0..s0"
+        ]
+    );
+}
+
+/// Range deletions between L1 tables that stay are written into outputs of
+/// their own, one for each gap, before the next key as well as past the last.
+#[compio::test]
+async fn range_deletions_between_l1_tables_that_stay_get_an_output_for_each_gap() {
+    let l1 = l1_after(|batch| {
+        batch.put(b"a5", b"new").expect("put");
+        batch.delete_range(b"d0", b"e0").expect("delete range");
+        batch.delete_range(b"h0", b"i0").expect("delete range");
+        batch.put(b"s0", b"new").expect("put");
+    })
+    .await;
+    let stayed = ["b1..b3 stayed", "f1..f3 stayed", "p1..p3 stayed"];
+    assert_eq!(
+        l1,
+        [
+            "a5..a5", stayed[0], "d0..e0)", stayed[1], "h0..i0)", stayed[2], "s0..s0"
+        ]
+    );
+}
+
+/// Range deletions past the last key a compaction writes go on past the L1
+/// tables that stay there, each into an output of its own.
+#[compio::test]
+async fn range_deletions_past_the_last_key_go_round_the_l1_tables_that_stay() {
+    let l1 = l1_after(|batch| {
+        batch.put(b"b2", b"new").expect("put");
+        batch.delete_range(b"h0", b"i0").expect("delete range");
+        batch.delete_range(b"r0", b"s0").expect("delete range");
+    })
+    .await;
+    assert_eq!(
+        l1,
+        [
+            "b1..b3",
+            "f1..f3 stayed",
+            "h0..i0)",
+            "p1..p3 stayed",
+            "r0..s0)"
+        ]
+    );
+}

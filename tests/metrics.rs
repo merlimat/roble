@@ -443,6 +443,62 @@ async fn a_drop_counts_the_tables_it_dropped_unread() {
     assert_eq!(moved("roble.compaction.tables"), 0, "{after:?}");
 }
 
+/// A table of L1 that a compaction out of L0 leaves where it is counts
+/// neither among the tables and bytes the compaction read nor among those it
+/// wrote.
+#[compio::test]
+async fn an_l1_table_left_in_place_counts_as_neither_read_nor_written() {
+    let (options, tag) = metered("left-in-place");
+    let env = SimEnv::new();
+    let db = roble::open_with(
+        &env,
+        &PathBuf::from("/db"),
+        options
+            .create_if_missing(true)
+            .disable_automatic_compactions(true),
+    )
+    .await
+    .expect("create");
+    let flush = async |keys: [&str; 2]| {
+        let mut batch = Batch::new();
+        for key in keys {
+            batch.put(key.as_bytes(), b"value").expect("put");
+        }
+        db.write_raw(&mut batch, true).await.expect("write");
+        db.flush().await.expect("flush").expect("a table")
+    };
+    for keys in [["a1", "a3"], ["b1", "b3"], ["c1", "c3"]] {
+        let table = flush(keys).await;
+        db.compact(0, &[table]).await.expect("compact into L1");
+    }
+    let l1 = db.versions().version.level(1).to_vec();
+    let table = flush(["a2", "c2"]).await;
+    let l0 = db.versions().version.level(0)[0].size;
+
+    let counted = |name| by_attr(reader(), &tag, name, "disk.io.direction");
+    let (tables, bytes) = (
+        counted("roble.compaction.tables"),
+        counted("roble.compaction.io"),
+    );
+    let outputs = db.compact(0, &[table]).await.expect("compact");
+    let after = db.versions().version.level(1).to_vec();
+    assert_eq!(after[1], l1[1], "the second stayed: {after:?}");
+    assert_eq!(outputs, [after[0].file_num, after[2].file_num]);
+
+    let moved = |name, before: &BTreeMap<String, i64>| {
+        let now = counted(name);
+        ["read", "write"].map(|d| now[d] - before[d])
+    };
+    assert_eq!(moved("roble.compaction.tables", &tables), [3, 2]);
+    assert_eq!(
+        moved("roble.compaction.io", &bytes),
+        [
+            (l0 + l1[0].size + l1[2].size) as i64,
+            (after[0].size + after[2].size) as i64
+        ]
+    );
+}
+
 /// A drop that failed is counted and said out loud, as a merge that failed
 /// is (`a_compaction_that_failed_is_counted_and_said_out_loud`), and for the
 /// same reason: the merge task that ran it has nobody to return it to.

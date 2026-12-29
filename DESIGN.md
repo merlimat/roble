@@ -2139,7 +2139,9 @@ stacked on one span only the newest is written. The keys a dropped tombstone
 hid in the merge are dropped all the same. The output is split at `Options::target_file_size` — 2 MiB
 for L0 and twice that for each level below, as Pebble's `TargetFileSizes` —
 and a tombstone straddling a split is clipped at it, so the tables either side
-meet at one user key rather than overlapping across it.
+meet at one user key rather than overlapping across it. A compaction out of L0
+also ends an output at each L1 table it leaves in place, whatever the output's
+size.
 
 **A compaction out of L0 never leaves behind an older L0 table that overlaps
 one it takes.** Two things take a deeper level's keys to be the older ones:
@@ -2151,6 +2153,40 @@ stays in L0, and a scan hides a key that `get` finds. `pick()` takes L0 whole.
 `compact` takes the tables it is named, and refuses a pick of part of L0 that
 would leave such a table behind. Pebble's base compaction keeps the same rule
 by growing over the older tables (`internal/manifest/l0_sublevels.go`).
+
+**A compaction out of L0 leaves an L1 table where it is, unread, if L0 has
+neither a key nor a range deletion in its range.** It used to merge every L1
+table between L0's first key and its last. A flush writes one table of
+whatever came in since the last flush, so where writes land far apart that
+table reaches over most of L1. Oxia stores a notification with each write,
+under a key that sorts far from the data, so there each L0 table spans the
+whole key space, and each compaction rewrote all of L1, the old notifications
+with it, for the few tables that had something new. Pebble also takes every
+table of its base level between the two ends (`setupInputs` in
+`compaction_picker.go`); it keeps the ends closer by splitting a flush into
+several tables (`FlushSplitBytes`).
+
+- **What decides it** (`Db::touched` in `src/compact.rs`) is a look at L0's
+  range deletions and a seek in each L0 table. The key a seek finds answers
+  for every L1 table before that key, so the tables that lie in one gap
+  between L0's keys, as old notifications do, cost one seek together. This
+  reads blocks, so it comes after the tables are claimed and the permit is let
+  go, where no flush waits behind it. The claim covers the tables that stay.
+- **No output spans a table that stays**, or L1's tables would overlap. The
+  merge ends one at each of them. It does so past its last key too, where only
+  range deletions are left to write: some may lie between two tables that
+  stay, or after the last.
+- **L1 holds more tables, and smaller ones**, because an output also ends
+  where its size would not have ended it.
+
+Counted on the simulated filesystem over 60,000 batches at Oxia's settings,
+each 100 overwrites and a notification: compactions read 2.4 bytes and wrote
+1.5 for each byte flushed, where they had read 5.5 and written 4.6, and rising
+as L1 filled. L1 ended with 125 tables for 50 MB, where it had ended with 12.
+A store flushed little and often ends with far more. After 3,000 flushes of
+14 KB, L1 held 1,249 tables with a median of 2 KB, where it had held 2: each
+compaction adds a table past the last one, and a table is merged again only
+once L0 has something for it.
 
 **Below L0 a compaction takes one table: the one whose overlap with the level
 below is the smallest share of its own size.** That overlap is what the merge
@@ -2752,7 +2788,11 @@ in both directions.
   deletes, range deletes, gets under every comparison, scans forward and
   reverse, flushes, compactions and reopens, checked against a `BTreeMap`, with
   a tiny cache and tiny memtables so flush, eviction and compaction happen
-  constantly.
+  constantly. `tests/model.rs` has a second sequence for the L1 tables that a
+  compaction out of L0 leaves in place (§9): flushes that reach over all of L1
+  with keys for little of it, and range deletions from one L1 table's bound to
+  another's. CI runs 40 seeds; `ROBLE_MODEL_SEEDS` runs more, and
+  `ROBLE_MODEL_SEED` replays one.
 - **Invariant checker** after every step: levels in key order and
   non-overlapping above L0,
   sublevels consistent, every file referenced by the current version present on
