@@ -336,6 +336,10 @@ impl<F: Fs> Db<F> {
         // the output is a file nothing refers to and the inputs are still the
         // database's.
         self.installed(&edit, &change).await?;
+        if output_level == 1 {
+            // What the picker weighs L1's tables by until the next one.
+            self.store.out_of_l0.set(crate::pick::OutOfL0::of(&inputs));
+        }
         for (file_num, entries, deletions) in written {
             self.saw_table_entries(file_num, entries);
             self.saw_table_deletions(file_num, &deletions);

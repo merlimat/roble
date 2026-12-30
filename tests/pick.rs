@@ -331,8 +331,14 @@ async fn a_level_below_l0_is_picked_one_table_at_a_time() {
 /// values as they are so a table's size is what its keys and values make it.
 async fn empty() -> (SimEnv, roble::Db<SimFs>) {
     let env = SimEnv::new();
-    let db = roble::open_with(
-        &env,
+    let db = reopened(&env).await;
+    (env, db)
+}
+
+/// The store of [`empty`], opened again.
+async fn reopened(env: &SimEnv) -> roble::Db<SimFs> {
+    roble::open_with(
+        env,
         Path::new("/db"),
         Options::new()
             .create_if_missing(true)
@@ -341,8 +347,7 @@ async fn empty() -> (SimEnv, roble::Db<SimFs>) {
             .compression(roble::Codec::None),
     )
     .await
-    .expect("open");
-    (env, db)
+    .expect("open")
 }
 
 /// Writes `count` keys under `prefix`, with values of 200 bytes, and
@@ -484,6 +489,141 @@ async fn tables_of_one_size_taking_the_same_share_below_go_by_file_number() {
     assert!(l1[0].2 > 0, "and take something along, or the tie is zero");
 
     assert_eq!(db.pick().expect("a pick").tables, vec![older]);
+}
+
+/// A store like [`empty`]'s whose L1 holds three tables of 20 keys, `q`, `r`
+/// and `s`. The last compaction out of L0 took two tables, one with 10 keys
+/// for `q` and a newer one with 10 for `s`. It wrote those two of L1 again,
+/// and left `r` where it was.
+///
+/// L2 holds 10 keys under `q`, none under `r` and `below_s` under `s`.
+async fn two_of_three_written_again(below_s: usize) -> (SimEnv, roble::Db<SimFs>) {
+    let (env, db) = empty().await;
+    table_in(&db, 2, "q", 10).await;
+    table_in(&db, 2, "s", below_s).await;
+    for prefix in ["q", "r", "s"] {
+        table_in(&db, 1, prefix, 20).await;
+    }
+    let left = db.versions().version.level(1)[1].file_num;
+
+    let l0 = [
+        table_in(&db, 0, "q", 10).await,
+        table_in(&db, 0, "s", 10).await,
+    ];
+    let outputs = db.compact(0, &l0).await.expect("compact");
+
+    let l1: Vec<u64> = with_overlap(&db, 1).iter().map(|t| t.0).collect();
+    assert_eq!(outputs.len(), 2, "an output on each side of `r`");
+    assert_eq!(l1, [outputs[0], left, outputs[1]], "and `r` where it was");
+    (env, db)
+}
+
+/// Compacts L1 away one pick at a time, and says which prefix went when.
+async fn out_of_l1<F: Fs>(db: &roble::Db<F>) -> String {
+    let mut order = String::new();
+    while !db.versions().version.level(1).is_empty() {
+        let pick = db.pick().expect("a pick");
+        assert_eq!((pick.level, pick.tables.len()), (1, 1));
+        {
+            let versions = db.versions();
+            let mut l1 = versions.version.level(1).iter();
+            let picked = l1.find(|t| t.file_num == pick.tables[0]).expect("in L1");
+            order.push(picked.smallest_user_key().expect("bound")[0] as char);
+        }
+        db.compact_once().await.expect("compact");
+    }
+    order
+}
+
+#[compio::test]
+async fn a_table_of_l1_that_costs_more_to_keep_than_to_move_goes_first() {
+    // The last compaction out of L0 read not quite two bytes of L1 for each
+    // of L0's. That is what a byte of `q` or `s` costs where it is, and `r`
+    // costs nothing. To move, `q` takes half its size of L2 along and `s` its
+    // whole size, so both go before `r`, though that meets nothing below.
+    // Moving `q` down is no compaction out of L0, and `s` is still weighed by
+    // the last one that was.
+    let (_env, db) = two_of_three_written_again(20).await;
+    assert_eq!(out_of_l1(&db).await, "qsr");
+
+    // Over three times its size of L2, `s` costs less to keep than to move,
+    // and the smallest share below decides between it and `r`.
+    let (_env, db) = two_of_three_written_again(70).await;
+    assert_eq!(out_of_l1(&db).await, "qrs");
+}
+
+#[compio::test]
+async fn a_store_just_opened_goes_by_the_share_below_until_l0_is_compacted() {
+    // What the last compaction out of L0 read is not on the disk. Without it
+    // no table costs anything to keep, and the first one to run after the
+    // open says again what does.
+    let (env, db) = two_of_three_written_again(20).await;
+    drop(db);
+    let db = reopened(&env).await;
+    let l1 = with_overlap(&db, 1);
+    assert_eq!(db.pick().expect("a pick").tables, [l1[1].0], "`r`: {l1:?}");
+
+    let written_again = table_in(&db, 1, "q", 10).await;
+    let l1 = with_overlap(&db, 1);
+    assert_eq!(db.pick().expect("a pick").tables, [written_again], "{l1:?}");
+}
+
+#[compio::test]
+async fn under_overwrites_of_any_key_l1_keeps_what_costs_nothing_there() {
+    // A store that writes a log of its writes under keys of their own, as
+    // Oxia does its notifications. Every compaction out of L0 has keys for
+    // all of L1's records and none for the log it already holds. Once L2
+    // has records from all over the key range, those of L1 meet some below
+    // and the log meets nothing. By that alone the log goes down, and L1,
+    // which has room for all the records, fills up with them.
+    let env = SimEnv::new();
+    let db = roble::open_with(
+        &env,
+        Path::new("/db"),
+        Options::new()
+            .create_if_missing(true)
+            .disable_automatic_compactions(true)
+            .l0_compaction_threshold(2)
+            .lbase_max_bytes(128 << 10)
+            .target_file_size(2 << 10)
+            .compression(roble::Codec::None),
+    )
+    .await
+    .expect("open");
+    // What L1 holds of each, added up over the last 100 flushes: a single
+    // compaction moves a good part of it.
+    let (mut records, mut log) = (0, 0);
+    for flush in 0..500 {
+        let mut batch = Batch::new();
+        for i in flush * 32..(flush + 1) * 32 {
+            // Each of 2,048 keys once before any of them again, far apart.
+            let key = format!("k{:04}", i * 789 % 2048);
+            batch.put(key.as_bytes(), &[b'v'; 30]).expect("put");
+        }
+        batch
+            .put(format!("log{flush:04}").as_bytes(), &[b'l'; 750])
+            .expect("put");
+        db.write_raw(&mut batch, true).await.expect("write");
+        db.flush().await.expect("flush").expect("a table");
+        while db.pick().is_some() {
+            db.compact_once().await.expect("compact");
+        }
+        if flush >= 400 {
+            for t in db.versions().version.level(1) {
+                if t.smallest_user_key().expect("bound")[0] == b'k' {
+                    records += t.size;
+                } else {
+                    log += t.size;
+                }
+            }
+        }
+    }
+    assert!(
+        records < log,
+        "L1 held {} bytes of records and {} of the log",
+        records / 100,
+        log / 100
+    );
 }
 
 #[compio::test]

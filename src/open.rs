@@ -263,6 +263,9 @@ pub(crate) struct Store<F: Fs> {
     /// Whether the last compaction failed, in which case the picker's answer
     /// is not worth asking for again until the version changes (§9).
     compaction_failed: std::cell::Cell<bool>,
+    /// What the last compaction out of L0 read, for the picker to tell what
+    /// keeping a table in L1 costs (§9, `crate::pick`).
+    pub(crate) out_of_l0: std::cell::Cell<crate::pick::OutOfL0>,
     /// What this store records, if anything (`crate::metrics`).
     ///
     /// Shared rather than owned outright because a scan outlives the call
@@ -642,6 +645,7 @@ async fn open_dir<E: Env>(
             compacting: Default::default(),
             compaction_waiters: Default::default(),
             compaction_failed: std::cell::Cell::new(false),
+            out_of_l0: Default::default(),
             flush_waiters: Default::default(),
             flush_failed: std::cell::Cell::new(false),
             stopped: std::cell::Cell::new(false),

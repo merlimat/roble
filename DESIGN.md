@@ -2226,10 +2226,55 @@ tables that each compaction writes again stayed. A load in key order leads
 there, because L1 and L2 then hold different stretches of keys. Counted on the
 simulated filesystem over 4,000,000 small records so loaded, with a
 notification for every 20: in the next million overwrites, compactions wrote
-5.8 bytes for each byte flushed, where they had written 11.6. From the fifth
-million on they write 14 either way. By then L2 holds records from all over
-the key range, so a table of records in L1 meets some and no longer ties with
-one of notifications.
+5.8 bytes for each byte flushed, where they had written 11.6.
+
+**A table of L1 that costs more to keep than to move goes before any other.**
+Every compaction out of L0 writes the L1 tables it has keys for again, and the
+share below says nothing of that. As overwrites go on, L2 comes to hold
+records from all over the key range. A table of records in L1 then always
+meets some of them, while one of old notifications still meets nothing. By the
+share alone the notifications went down, where they had cost nothing, until L1
+held little but records, and from the fifth million overwrites on compactions
+wrote 14 bytes for each byte flushed whichever way ties went.
+
+Both costs are in bytes read of the level below for each byte that goes down
+into it. Moving a table costs its share. Keeping it costs what the last
+compaction out of L0 read of L1 for each byte it took out of L0, or nothing if
+that one did not write the table again. The fewer bytes of such tables L1
+holds, the less each compaction out of L0 reads, and the more of L2 each of
+them lies over. With writes spread evenly the two costs have the same product
+whatever L1 holds, so their sum is the smallest where they are equal. That is
+where such a table stops going first.
+
+- **A table's sequence numbers tell** whether the last compaction out of L0
+  wrote it again. All the keys L1 had before are older than those that came
+  out of L0, and such a table holds both.
+- **The store remembers three numbers** of that compaction (`OutOfL0` in
+  `src/pick.rs`): the oldest sequence number it took out of L0, and the bytes
+  it read of L0 and of L1. They change only when the next one lands, and so
+  only along with the version, and a seeded run replays them. They are not on
+  the disk, so a store that has just opened goes by the share alone until it
+  has compacted L0 once.
+- **One compaction stands for those to come.** One unlike the others sways the
+  picks until the next, which is as many tables as it takes to bring L1 back
+  under its allowance.
+
+Counted as above, compactions write 7.4 bytes for each byte flushed in the
+first million overwrites, more than the 5.8 they wrote by the share and the
+size alone, and 5.9 to 6.5 in each one after, where they had come to write 14.
+L1 ends with 17 MB of records and 49 of notifications, where it had ended with
+66 and 1. Over 285 MB of larger records they write 11, where they had written
+13. Where L0 has keys for every table of L1, all of them are written again and
+the share decides, as before. Inserts in key order settle at about 2.5 bytes,
+as before, but after 5 million records and not 9 million. Until then old
+notifications pile up in L1, and they write less than 2.
+
+The bench's mix with notifications ran 1.32 to 1.68 times as fast in three
+rounds, for half the bytes written, over 640,000 records (90 MiB) with L0
+compacted at two layers, as Oxia does. At four layers, roble's default, a
+compaction out of L0 takes twice as much, so L1 may hold more records before
+the two costs meet. There the mix ran as before, within the noise, over 20,
+200 and 850 MiB. In YCSB's A to F it changed no pick.
 
 The smallest share replaced taking the largest table, which looked like the
 cheaper rule and was not. A merge cuts its outputs by an estimate that leaves
@@ -3204,7 +3249,8 @@ Stated rather than quietly decided:
   count, so the shape is not what is costing the reads. It remains a question
   about what Go Pebble will do with a shard roble shaped, not about speed.
   Which table a level gives up has since stopped being one: that is Pebble's
-  rule now, because the largest table cost about five times the writes (§9).
+  rule now, because the largest table cost about five times the writes. Only
+  L1's tables that cost more to keep than to move go before it (§9).
 - **What a cold read costs**, which the benchmark asked rather than answered.
   `bench/`'s `get-cold` phase closes every store, opens it again and does one
   point lookup, which is the state a shard Oxia has just been handed is in.

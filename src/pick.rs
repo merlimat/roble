@@ -23,14 +23,17 @@
 //! or what it picks, so this is roble's own and is deliberately simpler than
 //! Pebble's, which sizes levels dynamically against the lowest non-empty one.
 //! Inside a level it picks as Pebble does: the table that takes the fewest
-//! bytes of the level below along with it, for its size.
+//! bytes of the level below along with it, for its size. In L1 one that costs
+//! more to keep than to move goes before it ([`OutOfL0`]).
 //!
 //! **One thing it does not do**, and it is §9 asking rather than an
 //! oversight: it reads no clock and draws no random number. A picker that did
 //! either would make a seeded run stop replaying, and replay is how the
 //! failure-path tests work at all (§10, §12). So what it decides is a
-//! function of the version alone, and two stores given the same version pick
-//! the same compaction.
+//! function of the version and of what the last compaction out of L0 read
+//! ([`OutOfL0`]). That second part is the store's history, and replays with
+//! it. It changes only when the version does, so asked twice about one
+//! version the picker gives one answer.
 //!
 //! **What it drops whole** ([`hidden`]) turns as well on the range deletions
 //! the store has learned of its tables, from the ones it wrote and the ones
@@ -178,7 +181,7 @@ impl<F: Fs> Db<F> {
         // to add, so what it can do is make the one it has the L0 one.
         let in_l0 = held(&versions.version, 0);
         if in_l0 >= self.l0_stop_writes_threshold() {
-            let tables = inputs_at(&versions.version, 0);
+            let tables = inputs_at(&versions.version, 0, self.store.out_of_l0.get());
             if !tables.is_empty() {
                 return Some(Pick {
                     level: 0,
@@ -201,7 +204,7 @@ impl<F: Fs> Db<F> {
             }
             let candidate = Pick {
                 level,
-                tables: inputs_at(&versions.version, level),
+                tables: inputs_at(&versions.version, level, self.store.out_of_l0.get()),
                 held,
                 allowance,
             };
@@ -322,8 +325,54 @@ impl<F: Fs> Db<F> {
     }
 }
 
-/// Which tables of `level` a compaction would take.
-fn inputs_at(version: &Version, level: u32) -> Vec<u64> {
+/// What the picker remembers of the last compaction out of L0, to tell what
+/// keeping a table in L1 costs (§9).
+///
+/// Only in memory. A store that has run none since it opened has all of it at
+/// zero, and then no table costs anything to keep.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OutOfL0 {
+    /// The oldest sequence number it took out of L0.
+    oldest: u64,
+    /// The bytes it read of L0.
+    l0: u64,
+    /// The bytes it read of L1.
+    l1: u64,
+}
+
+impl OutOfL0 {
+    /// Of a compaction out of L0 that read `inputs`, each with its level.
+    pub(crate) fn of(inputs: &[(u32, Table)]) -> OutOfL0 {
+        let at = |level| inputs.iter().filter(move |(l, _)| *l == level);
+        OutOfL0 {
+            oldest: at(0).map(|(_, t)| t.smallest_seq_num).min().unwrap_or(0),
+            l0: at(0).map(|(_, t)| t.size).sum(),
+            l1: at(1).map(|(_, t)| t.size).sum(),
+        }
+    }
+
+    /// Whether `table` costs more to keep in L1 than to move into L2, where
+    /// it meets `over` bytes.
+    ///
+    /// The next compaction out of L0 is taken to write again the tables that
+    /// the last one did. Such a table holds keys that were in L1 before, all
+    /// older than what came out of L0, as well as keys that did come out of
+    /// L0, so its sequence numbers tell. Any other costs nothing to keep.
+    ///
+    /// Both costs are the bytes read of the level below for each byte taken
+    /// down into it: `l1 / l0` for the tables kept, and `over / size` to move
+    /// this one. Compared by cross-multiplying, as the levels' scores are.
+    fn costs_more_to_keep(&self, table: &Table, over: u64) -> bool {
+        let written_again =
+            table.smallest_seq_num < self.oldest && self.oldest <= table.largest_seq_num;
+        written_again
+            && (over as u128) * (self.l0 as u128) < (self.l1 as u128) * (table.size as u128)
+    }
+}
+
+/// Which tables of `level` a compaction would take, `last` being the last
+/// one out of L0.
+fn inputs_at(version: &Version, level: u32, last: OutOfL0) -> Vec<u64> {
     let tables = version.level(level);
     if level == 0 {
         // All of L0. Its tables overlap each other, so compacting one means
@@ -361,14 +410,25 @@ fn inputs_at(version: &Version, level: u32) -> Vec<u64> {
     // each compaction writes again stayed. The number still decides between
     // tables of one size, so that it is not left to whatever order the
     // version happens to hold them in.
+    //
+    // Before any of these goes a table of L1 that costs more to keep than to
+    // move. Every compaction out of L0 writes the tables of L1 it has keys
+    // for again, and the share says nothing of that. By the share alone a
+    // table that L0 has nothing for, and that meets nothing below, always
+    // went first, and L1 filled up with the others.
     let below = version.level(level + 1);
     let all_below: u64 = below.iter().map(|t| t.size).sum();
     tables
         .iter()
         .map(|t| (overlap(t, below).unwrap_or(all_below), t))
         .min_by(|(over_a, a), (over_b, b)| {
-            ((*over_a as u128) * (b.size as u128))
-                .cmp(&((*over_b as u128) * (a.size as u128)))
+            let first = |over, t| level == 1 && last.costs_more_to_keep(t, over);
+            first(*over_b, b)
+                .cmp(&first(*over_a, a))
+                .then(
+                    ((*over_a as u128) * (b.size as u128))
+                        .cmp(&((*over_b as u128) * (a.size as u128))),
+                )
                 .then(b.size.cmp(&a.size))
                 .then(a.file_num.cmp(&b.file_num))
         })
@@ -630,6 +690,42 @@ mod tests {
 
     fn known(of: &[(u64, &[Tombstone])]) -> BTreeMap<u64, Deletions> {
         of.iter().map(|(f, d)| (*f, deletions(d))).collect()
+    }
+
+    #[test]
+    fn a_table_costs_something_to_keep_only_in_l1_and_only_if_written_again() {
+        // Two tables of 100 bytes, 11 over 150 bytes of the level below and
+        // 12 over none and old, so 11 goes first only if it costs more to
+        // keep.
+        let over = NewTable {
+            size: 150,
+            ..table(21, "a", "b", (0, 0), false)
+        };
+        let picked = |level, last| {
+            let v = version(vec![
+                at(level, table(11, "a", "c", (10, 60), false)),
+                at(level, table(12, "n", "p", (1, 5), false)),
+                at(level + 1, over.clone()),
+            ]);
+            inputs_at(&v, level, last)[0]
+        };
+        // 151 bytes of L1 for each 100 of L0, against 150 of L2 for its 100.
+        let last = OutOfL0 {
+            oldest: 40,
+            l0: 100,
+            l1: 151,
+        };
+        assert_eq!(picked(1, last), 11);
+        assert_eq!(picked(1, OutOfL0 { l1: 150, ..last }), 12, "as much");
+        assert_eq!(picked(1, OutOfL0::default()), 12, "nothing remembered");
+        assert_eq!(picked(2, last), 12, "L0 is not compacted into L2");
+
+        // It holds sequence numbers 10 to 60. Written again, it holds some
+        // from before the last compaction and some that one took out of L0.
+        assert_eq!(picked(1, OutOfL0 { oldest: 11, ..last }), 11);
+        assert_eq!(picked(1, OutOfL0 { oldest: 10, ..last }), 12, "all new");
+        assert_eq!(picked(1, OutOfL0 { oldest: 60, ..last }), 11);
+        assert_eq!(picked(1, OutOfL0 { oldest: 61, ..last }), 12, "all old");
     }
 
     #[test]
