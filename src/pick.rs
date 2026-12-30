@@ -350,9 +350,17 @@ fn inputs_at(version: &Version, level: u32) -> Vec<u64> {
     // below it overlapped many times over, while the narrow tables between
     // them stayed where they were.
     //
-    // Compared by cross-multiplying, as the levels' scores are, and ties by
-    // file number, so two tables with the same share do not leave the
-    // decision to whatever order the version happens to hold them in.
+    // Compared by cross-multiplying, as the levels' scores are. Tables with
+    // the same share, which mostly means that they meet nothing below, cost
+    // the same to move for each of their bytes. The largest of them goes
+    // first, because it takes the level furthest down in one compaction.
+    //
+    // The lowest file number, which used to break every tie, keeps the wrong
+    // tables. One that L0's compactions leave in place keeps its number and
+    // costs nothing where it is, yet it always went first, and those that
+    // each compaction writes again stayed. The number still decides between
+    // tables of one size, so that it is not left to whatever order the
+    // version happens to hold them in.
     let below = version.level(level + 1);
     let all_below: u64 = below.iter().map(|t| t.size).sum();
     tables
@@ -361,6 +369,7 @@ fn inputs_at(version: &Version, level: u32) -> Vec<u64> {
         .min_by(|(over_a, a), (over_b, b)| {
             ((*over_a as u128) * (b.size as u128))
                 .cmp(&((*over_b as u128) * (a.size as u128)))
+                .then(b.size.cmp(&a.size))
                 .then(a.file_num.cmp(&b.file_num))
         })
         .map(|(_, t)| vec![t.file_num])

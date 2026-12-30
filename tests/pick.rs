@@ -442,10 +442,30 @@ async fn the_table_taking_the_least_below_for_its_size_is_picked() {
 }
 
 #[compio::test]
-async fn tables_taking_the_same_share_below_go_by_file_number() {
+async fn of_tables_taking_the_same_share_below_the_largest_goes_first() {
+    // Neither table meets anything in L2, so each moves for its own bytes
+    // alone. The largest takes the level furthest down in one compaction,
+    // though the other one has the lower file number.
+    let (_env, db) = empty().await;
+
+    let smaller = table_in(&db, 1, "s", 10).await;
+    let largest = table_in(&db, 1, "t", 20).await;
+    assert!(smaller < largest, "the smaller one should be the older");
+
+    let l1 = with_overlap(&db, 1);
+    assert_eq!(l1.len(), 2);
+    assert_eq!((l1[0].0, l1[0].2), (smaller, 0), "nothing below: {l1:?}");
+    assert_eq!((l1[1].0, l1[1].2), (largest, 0), "nothing below: {l1:?}");
+    assert!(l1[0].1 < l1[1].1, "and one is larger: {l1:?}");
+
+    assert_eq!(db.pick().expect("a pick").tables, vec![largest]);
+}
+
+#[compio::test]
+async fn tables_of_one_size_taking_the_same_share_below_go_by_file_number() {
     // Two tables built alike over two ranges laid out alike take exactly the
-    // same share, and the lower file number wins — not the first in key
-    // order, which here is the other one.
+    // same share and are of one size, and the lower file number wins — not
+    // the first in key order, which here is the other one.
     let (_env, db) = empty().await;
 
     table_in(&db, 2, "s", 10).await;

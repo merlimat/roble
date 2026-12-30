@@ -2214,16 +2214,31 @@ below is the smallest share of its own size.** That overlap is what the merge
 reads and writes again besides the table, so this is the pick that moves a
 byte down for the fewest bytes written. It is RocksDB's `kMinOverlappingRatio`,
 and Pebble's `pickCompactionSeedFile` picks the same way. The share is
-compared by cross-multiplying, as the levels' scores are, and a tie goes to
-the lower file number.
+compared by cross-multiplying, as the levels' scores are.
 
-It replaced taking the largest table, which looked like the cheaper rule and
-was not. A merge cuts its outputs by an estimate that leaves out the filter it
-writes afterwards, so a table's size grows with the entries it holds. Where
-writes land at many places at once, the tables holding the most are the ones
-spread widest over the key space. An index that appends under thousands of
-prefixes at once, each at its own end of the key space, showed what that does. Over 100 million batches the largest
-pick locked onto the two ends of the key space:
+A tie goes to the largest table, and between tables of one size to the lower
+file number. Most ties are between tables that meet nothing below. Those cost
+the same to move for each of their bytes, and the largest takes the level
+furthest down in one compaction. The file number used to decide alone, and it
+kept the wrong tables in L1. One that compactions out of L0 leave in place
+keeps its number and costs nothing where it is, yet it went first, and the
+tables that each compaction writes again stayed. A load in key order leads
+there, because L1 and L2 then hold different stretches of keys. Counted on the
+simulated filesystem over 4,000,000 small records so loaded, with a
+notification for every 20: in the next million overwrites, compactions wrote
+5.8 bytes for each byte flushed, where they had written 11.6. From the fifth
+million on they write 14 either way. By then L2 holds records from all over
+the key range, so a table of records in L1 meets some and no longer ties with
+one of notifications.
+
+The smallest share replaced taking the largest table, which looked like the
+cheaper rule and was not. A merge cuts its outputs by an estimate that leaves
+out the filter it writes afterwards, so a table's size grows with the entries
+it holds. Where writes land at many places at once, the tables holding the
+most are the ones spread widest over the key space. An index that appends
+under thousands of prefixes at once, each at its own end of the key space,
+showed what that does. Over 100 million batches the largest pick locked onto
+the two ends of the key space:
 
 - An L1 table it picked overlapped 31 to 40 times its size in L2, against a
   level mean of 7 to 8.
