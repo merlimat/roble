@@ -2270,11 +2270,13 @@ as before, but after 5 million records and not 9 million. Until then old
 notifications pile up in L1, and they write less than 2.
 
 The bench's mix with notifications ran 1.32 to 1.68 times as fast in three
-rounds, for half the bytes written, over 640,000 records (90 MiB) with L0
-compacted at two layers, as Oxia does. At four layers, roble's default, a
-compaction out of L0 takes twice as much, so L1 may hold more records before
-the two costs meet. There the mix ran as before, within the noise, over 20,
-200 and 850 MiB. In YCSB's A to F it changed no pick.
+rounds, for half the bytes written, over 640,000 records (90 MiB) with a 4 MiB
+memtable and L0 compacted at two layers, as Oxia does. The bench has no flag
+for the layers, so its `src/engine.rs` was built with
+`l0_compaction_threshold(2)`. At four layers, roble's default, a compaction
+out of L0 takes twice as much, so L1 may hold more records before the two
+costs meet. There the mix ran as before, within the noise, over 20, 200 and
+850 MiB. In YCSB's A to F, over 200 MiB, it changed no pick.
 
 The smallest share replaced taking the largest table, which looked like the
 cheaper rule and was not. A merge cuts its outputs by an estimate that leaves
