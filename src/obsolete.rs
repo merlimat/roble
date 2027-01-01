@@ -409,6 +409,7 @@ impl<F: Fs> Db<F> {
         in_use.extend(self.pending().tables());
         let removed = remove_obsolete(self.fs(), &self.store.dir, &names, &live, &in_use).await?;
         self.forget_markers(&removed);
+        self.forget_tables_except(&live.tables);
         Ok(removed)
     }
 

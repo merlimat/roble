@@ -265,7 +265,7 @@ impl<F: Fs> Db<F> {
         // after every write — but it does mean the files are on disk while
         // another change can be underway, which is what `writing` is for.
         let mut new_tables = Vec::new();
-        let mut written: Vec<(u64, u64, Vec<Tombstone>)> = Vec::new();
+        let mut written: Vec<(u64, Counts, Vec<Tombstone>)> = Vec::new();
         let mut writing = self.pending().writing();
         // The output the merge is part way through: its number, its file, and
         // how much of it is on disk. `None` until the first chunk of one
@@ -284,7 +284,7 @@ impl<F: Fs> Db<F> {
             async |chunk| {
                 let (bytes, last) = match chunk {
                     Chunk::More(bytes) => (bytes, None),
-                    Chunk::Last(bytes, bounds, entries) => (bytes, Some((bounds, entries))),
+                    Chunk::Last(bytes, bounds, counts) => (bytes, Some((bounds, counts))),
                 };
                 if open.is_none() {
                     let file_num = self.take_file_num(&mut writing).await?;
@@ -294,9 +294,9 @@ impl<F: Fs> Db<F> {
                     let (_, disk, at) = open.as_mut().expect("just opened above");
                     self.append_table(disk, at, bytes).await?
                 };
-                if let Some((mut bounds, entries)) = last {
+                if let Some((mut bounds, counts)) = last {
                     let (file_num, disk, size) = open.take().expect("open, and the last of it");
-                    written.push((file_num, entries, bounds.take_deletions()));
+                    written.push((file_num, counts, bounds.take_deletions()));
                     let mut new_table = bounds.into_new_table(output_level, file_num)?;
                     new_table.size = size;
                     self.store.metrics.compaction_tables[1].add(1);
@@ -345,8 +345,11 @@ impl<F: Fs> Db<F> {
             // What the picker weighs L1's tables by until the next one.
             self.store.out_of_l0.set(crate::pick::OutOfL0::of(&inputs));
         }
-        for (file_num, entries, deletions) in written {
-            self.saw_table_entries(file_num, entries);
+        for (file_num, counts, deletions) in written {
+            self.saw_table_entries(file_num, counts.entries);
+            if counts.deletions == 0 {
+                self.saw_table_without_deletions(file_num);
+            }
             self.saw_table_deletions(file_num, &deletions);
         }
         self.recount_records();
@@ -361,8 +364,8 @@ impl<F: Fs> Db<F> {
     /// merge would have no other key to put beside its own, and that holds
     /// no deletion, so the merge would have none to drop: a table keeps one
     /// version of a key, and only a deletion or what it hides is ever left
-    /// out. Its properties say whether it holds any, a point deletion or a
-    /// range's, and one that does not say is merged.
+    /// out. [`Db::holds_no_deletion`] says whether it holds any, a point
+    /// deletion or a range's, without opening a table the store wrote.
     ///
     /// A move is sound for any table that meets nothing below. Nothing in
     /// the version changes but the level it is in, where it overlaps no
@@ -381,7 +384,7 @@ impl<F: Fs> Db<F> {
         if *level == 0 {
             return Ok(None);
         }
-        let holds_none = self.open_table(table.file_num).await?.deletions == Some(0);
+        let holds_none = self.holds_no_deletion(table.file_num).await?;
         Ok(holds_none.then_some(table))
     }
 
@@ -391,8 +394,9 @@ impl<F: Fs> Db<F> {
     ///
     /// Nothing is read or written, so it counts in neither
     /// `roble.compaction.tables` nor `roble.compaction.io`, and no file
-    /// number is spent. The table's reader, and the blocks of it the cache
-    /// holds, go on serving it: they are the file's, whatever its level.
+    /// number is spent. The table's reader, if it has one, and the blocks of
+    /// it the cache holds go on serving it: they are the file's, whatever its
+    /// level.
     ///
     /// Returns the table's number, as a merge returns its outputs'.
     async fn move_down(&self, output_level: u32, table: &TableMeta) -> Result<Vec<u64>> {
@@ -760,7 +764,16 @@ pub(crate) enum Chunk {
     /// More of the output being built, to append to it.
     More(Vec<u8>),
     /// The last of an output, with what the MANIFEST needs for it.
-    Last(Vec<u8>, Bounds, u64),
+    Last(Vec<u8>, Bounds, Counts),
+}
+
+/// What a finished output holds, for the store to learn once the output is
+/// its.
+pub(crate) struct Counts {
+    /// Its point entries.
+    entries: u64,
+    /// Its deletions, of single keys and of ranges together.
+    deletions: u64,
 }
 
 /// Merges every input into tables of up to `target_bytes`, dropping what may
@@ -931,9 +944,9 @@ async fn merge<D: Disk>(
         open.end_at(stays, &written, compression, &mut write)
             .await?;
     }
-    if let Some((bytes, bounds, entries)) = open.finish(&written, None)? {
+    if let Some((bytes, bounds, counts)) = open.finish(&written, None)? {
         // Nothing left to hand the buffer on to: this was the last output.
-        let _ = write(Chunk::Last(bytes, bounds, entries)).await?;
+        let _ = write(Chunk::Last(bytes, bounds, counts)).await?;
     }
     Ok(())
 }
@@ -989,11 +1002,11 @@ impl Output {
         }
         let next = Output::new(Some(end.to_vec()), compression)?;
         let finished = std::mem::replace(self, next);
-        if let Some((bytes, bounds, entries)) = finished.finish(tombstones, Some(end))? {
+        if let Some((bytes, bounds, counts)) = finished.finish(tombstones, Some(end))? {
             // To the table that has just been started: the buffer the last
             // one's bytes went to the disk in is the one this one's want
             // (`TableWriter::reuse`).
-            let spent = write(Chunk::Last(bytes, bounds, entries)).await?;
+            let spent = write(Chunk::Last(bytes, bounds, counts)).await?;
             self.writer.reuse(spent);
         }
         Ok(())
@@ -1009,7 +1022,7 @@ impl Output {
         mut self,
         tombstones: &[Tombstone],
         end: Option<&[u8]>,
-    ) -> Result<Option<(Vec<u8>, Bounds, u64)>> {
+    ) -> Result<Option<(Vec<u8>, Bounds, Counts)>> {
         let mut wrote = self.points > 0;
         for t in tombstones {
             let Some(clipped) = clip(t, self.start.as_deref(), end) else {
@@ -1023,7 +1036,10 @@ impl Output {
         if !wrote {
             return Ok(None);
         }
-        let entries = self.points as u64;
+        let counts = Counts {
+            entries: self.points as u64,
+            deletions: self.writer.num_deletions(),
+        };
         // The whole table in one buffer, which is what `finish` gives a
         // caller that took nothing as it went. A flush streams instead
         // (`crate::flush`), and this could: the writer holds no finished
@@ -1031,7 +1047,7 @@ impl Output {
         // *to* — a merge has no file open, because it does not know which
         // table it is writing until it decides to end one, and giving it one
         // is the per-table sink a compaction needs first.
-        Ok(Some((self.writer.finish()?, self.bounds, entries)))
+        Ok(Some((self.writer.finish()?, self.bounds, counts)))
     }
 }
 

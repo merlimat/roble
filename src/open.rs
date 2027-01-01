@@ -645,6 +645,7 @@ async fn open_dir<E: Env>(
         readers: std::rc::Rc::clone(&readers),
         entries: Default::default(),
         deletions: Default::default(),
+        without_deletions: Default::default(),
         read_only,
     });
     let db = Db {
@@ -2139,6 +2140,43 @@ impl<F: Fs> Db<F> {
         }
     }
 
+    /// Takes note that a table the store wrote holds no deletion, once the
+    /// version names it.
+    pub(crate) fn saw_table_without_deletions(&self, file_num: u64) {
+        self.store
+            .tables
+            .without_deletions
+            .borrow_mut()
+            .insert(file_num);
+    }
+
+    /// Whether a table holds no deletion, of a key or of a range.
+    ///
+    /// Known of a table the store wrote since it opened, which is then not
+    /// opened to be asked. Any other says so in its properties, and one whose
+    /// properties do not is taken to hold some.
+    pub(crate) async fn holds_no_deletion(&self, file_num: u64) -> Result<bool> {
+        if self
+            .store
+            .tables
+            .without_deletions
+            .borrow()
+            .contains(&file_num)
+        {
+            return Ok(true);
+        }
+        Ok(self.open_table(file_num).await?.deletions == Some(0))
+    }
+
+    /// Forgets which tables hold no deletion, but for the `live` ones.
+    pub(crate) fn forget_tables_except(&self, live: &std::collections::BTreeSet<u64>) {
+        self.store
+            .tables
+            .without_deletions
+            .borrow_mut()
+            .retain(|file_num| live.contains(file_num));
+    }
+
     /// The tables a range deletion above them hides entirely, which a
     /// compaction can drop without reading them (`crate::pick::hidden`), but
     /// none a compaction underway has claimed.
@@ -2551,6 +2589,14 @@ pub(crate) struct Tables<F: Fs> {
     /// something has opened that table, or written it; Pebble reads every
     /// table's in the background after it opens instead.
     deletions: std::cell::RefCell<std::collections::BTreeMap<u64, crate::pick::Deletions>>,
+    /// The tables a compaction wrote since the store opened that hold no
+    /// deletion at all, of a key or of a range.
+    ///
+    /// Such a table can be moved down a level as it is, and this is how the
+    /// store knows without opening it (`crate::compact`). Nothing else would
+    /// have it open: no read has come to it, and a cache with no bound on its
+    /// readers would hold this one until the table is deleted.
+    without_deletions: std::cell::RefCell<std::collections::BTreeSet<u64>>,
     /// Whether the store is a reader beside a writer, for which a table that
     /// has gone is stale rather than lost ([`retired`]).
     read_only: bool,

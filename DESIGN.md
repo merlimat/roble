@@ -2329,6 +2329,11 @@ Two kinds of table are merged as before:
   wrote the table again. A move would still be sound: nothing of the version
   changes but the level the table is in, where it overlaps nothing, and all
   that was above it is above it still.
+  The store knows which of the tables it wrote since it opened hold none
+  (`Db::holds_no_deletion`). It opens any other to read the count. Opening
+  every one only to move it kept it open from then on, where the table cache
+  has no bound on its readers: no read had asked for the table, and it stayed
+  open until a compaction took it out of the store.
 - **A table of L0**, which is a whole memtable and uncompressed, where the
   levels below hold tables of their own size in their own compression.
 

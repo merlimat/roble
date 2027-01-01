@@ -2955,6 +2955,32 @@ async fn a_table_that_meets_nothing_below_is_moved_and_not_written_again() {
     assert_eq!(contents(&db).await, keys(0..4));
 }
 
+/// A table the store wrote is moved without being opened: what it holds was
+/// known as it was written. A store that has just opened knows it of none, so
+/// there the table is opened to be asked, and moved.
+#[compio::test]
+async fn a_table_the_store_wrote_is_moved_without_being_opened() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    // Every open of a table advises its disk.
+    let opened = |table: u64| {
+        env.sim()
+            .advised_random(&dir.join(roble_format::files::table_filename(table)))
+    };
+    let (db, table) = one_table_in_l1(&env, &dir, Options::new()).await;
+    for into in 2..=3 {
+        let moved = db.compact(into - 1, &[table]).await.expect("compact");
+        assert_eq!(moved, [table], "into L{into}");
+    }
+    assert!(!opened(table), "opened to be moved");
+    drop(db);
+
+    let db = open_unscheduled(&env, &dir).await;
+    assert_eq!(db.compact(3, &[table]).await.expect("compact"), [table]);
+    assert!(opened(table), "moved by a store that did not know it");
+    assert_eq!(contents(&db).await, keys(0..4));
+}
+
 /// A table that holds a deletion is merged though nothing in the level below
 /// meets it: a merge into a level with nothing under the table drops the
 /// deletion, and a table moved with it would keep it.

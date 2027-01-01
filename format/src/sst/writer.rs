@@ -254,6 +254,13 @@ impl TableWriter {
         self.range_del.add(start, end, seq_num)
     }
 
+    /// How many deletions were added so far, of single keys and of ranges
+    /// together: what [`TableWriter::finish`] writes as the table's
+    /// `rocksdb.deleted.keys`.
+    pub fn num_deletions(&self) -> u64 {
+        self.num_deletions + self.range_del.len() as u64
+    }
+
     /// Refuses a key that does not sort after the last one added, and says
     /// of one that does whether it is an older version of that one's user
     /// key.
@@ -477,9 +484,10 @@ impl TableWriter {
         // addTombstone increments NumEntries and NumDeletions as well as
         // NumRangeDeletions, so a table's entry count includes its tombstones.
         let tombstones = self.range_del.len() as u64;
+        let deletions = self.num_deletions();
         put_num("rocksdb.num.entries", self.num_entries + tombstones);
         put_num("rocksdb.num.data.blocks", self.num_data_blocks);
-        put_num("rocksdb.deleted.keys", self.num_deletions + tombstones);
+        put_num("rocksdb.deleted.keys", deletions);
         put_num("rocksdb.num.range-deletions", tombstones);
         put_num(
             "rocksdb.raw.key.size",
