@@ -3106,6 +3106,31 @@ async fn small_tables_l0_has_nothing_for_are_written_again_as_one() {
     settled_as(&db, &model, "after a crash and a reopen").await;
 }
 
+/// A store that has many small tables already, from before they were joined,
+/// is rid of them a few at a time: no compaction reads them all at once.
+#[compio::test]
+async fn many_small_tables_are_joined_over_several_compactions() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    for i in 0..200 {
+        into_l1(&db, |b| b.put(format!("m{i:03}").as_bytes(), b"v").unwrap()).await;
+    }
+    let mut before = level(&db, 1).len();
+    assert_eq!(before, 200);
+    for _ in 0..12 {
+        into_l1(&db, |b| {
+            b.put(b"a", b"v").unwrap();
+            b.put(b"z", b"v").unwrap();
+        })
+        .await;
+        let after = level(&db, 1).len();
+        assert!(before - after.min(before) < 32, "{before} to {after}");
+        before = after;
+    }
+    assert!(before < 20, "{before} left: {:?}", bounds_at(&db, 1));
+}
+
 /// Small tables with something new between them are not written as one: the
 /// next key to come there would take all of it. A new key parts them, and so
 /// does a range deletion.

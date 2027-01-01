@@ -518,7 +518,10 @@ impl<F: Fs> Db<F> {
         for stretch in stretches {
             let mut joins = vec![false; stretch.len()];
             if let [_, inner @ .., _] = stretch.as_slice() {
-                for run in worth_joining(inner, self.target_file_size(1)) {
+                // One run of each. A stretch gains a table or so at each
+                // compaction, so that keeps up, and a store with many such
+                // tables does not have all of them open at once.
+                if let Some(run) = worth_joining(inner, self.target_file_size(1)).first() {
                     joins[run.start + 1..run.end + 1].fill(true);
                 }
             }

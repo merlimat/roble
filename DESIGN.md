@@ -2332,6 +2332,13 @@ than fewer files are:
   The next compaction out of L0 does not read them.
 - **The size is L1's at every level.** To a level whose tables are twice as
   large, or four times, every table L1 cut would be small.
+- **A run is of 32 tables at most**, and a compaction out of L0 takes one of
+  each stretch. A merge holds its inputs open, and a store that was written
+  before there was this rule can hold hundreds of small tables. Without the
+  limit the first compaction to find 240 of them read them all, and with it
+  none read more than 38 tables. Where they are joined as they come, one at
+  Oxia's settings reads about 15. What such a store holds in L2 already is
+  joined only once another small table lands beside it.
 
 Counted on the simulated filesystem with Oxia's settings and table sizes, over
 4,000,000 records and 9,600,000 overwrites: 398 tables became 73, and
@@ -2340,11 +2347,13 @@ compactions wrote 14.3 bytes for each byte flushed, where they had written
 9.0. Inserts in key order with a notification for every 50 went from 145 to 91,
 for 2.33 bytes and not 2.24. A store flushed every 16 KB had 919 and has 18.
 That is the price, each such byte written once more. In the bench's mix with
-notifications, at a 4 MiB memtable and two layers, it is 2.5% of the CPU an
-operation over 90 MiB of records and 4.6% over 20 MiB, where notifications are
-most of what is written. At four layers and in a load there was no difference
-to see. (Measured on a Mac, unlike the other figures here: six rounds beside
-two copies of the store before, five for the last two.)
+notifications, at a 4 MiB memtable and two layers, an operation takes 2.9%
+more CPU over 90 MiB of records, at 0.97 times the rate, and 4.4% more over
+20 MiB, at 0.96 times, where notifications are most of what is written. At
+four layers, and in a load in key order, there was no difference to see.
+(Measured on a Mac, unlike the other figures here: the median over six rounds
+of the ratio to the store before, two copies of which ran in each round and
+came out within 1% of each other.)
 
 Two other rules were counted and not taken. Letting the last small table join
 every compaction until it is full is simpler, and wrote 27.5 bytes where 14.0

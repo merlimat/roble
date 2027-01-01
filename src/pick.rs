@@ -454,6 +454,13 @@ const SMALL: u64 = 4;
 /// number writes more often, and a higher one leaves more tables standing.
 const JOIN: u64 = 8;
 
+/// The most tables written again as one (§9).
+///
+/// A merge holds all of them open. Where they are joined as they come, a run
+/// is worth it well before it has this many. A store that had none joined for
+/// a while may hold hundreds, and is rid of them over several compactions.
+const MOST: usize = 32;
+
 /// Of `tables`, neighbours in one level, the runs worth writing again as one
 /// table, `full` being the size a compaction into L1 cuts its outputs at.
 ///
@@ -466,6 +473,9 @@ const JOIN: u64 = 8;
 /// that only grow leave them, and no later key comes between those. Where
 /// keys come in no order the next may land anywhere, and would take all of
 /// what the small tables had become along, where it took none of them.
+///
+/// No run is of more than [`MOST`] tables. They come in the order of their
+/// keys.
 ///
 /// `full` is L1's at every level. What L1 cuts is small to a level further
 /// down, and a table is moved there for not being written again.
@@ -488,12 +498,16 @@ pub(crate) fn worth_joining(tables: &[&Table], full: u64) -> Vec<Range<usize>> {
         let largest = tables[at].size;
         let all: u64 = tables[run.clone()].iter().map(|t| t.size).sum();
         // Short of a full table by a small one, which the next might not fit.
-        if largest < small && all >= (full - small).min(JOIN * largest) {
-            runs.push(run);
-        } else {
+        if largest >= small || all < (full - small).min(JOIN * largest) {
             // There may still be one on either side of its largest table.
             left.push(at + 1..run.end);
             left.push(run.start..at);
+        } else if run.len() > MOST {
+            let middle = run.start + run.len() / 2;
+            left.push(middle..run.end);
+            left.push(run.start..middle);
+        } else {
+            runs.push(run);
         }
     }
     runs
@@ -946,6 +960,16 @@ mod tests {
         // Until there are eight of those too.
         let most = [[16; 7].as_slice(), &[2; 8]].concat();
         assert_eq!(joined(&most), [&most[..]]);
+    }
+
+    #[test]
+    fn no_more_than_a_few_tables_are_joined_at_once() {
+        assert_eq!(joined(&[2; MOST]), [[2; MOST]]);
+        assert_eq!(joined(&[2; 100]), [[2; 25]; 4]);
+        // Each half is weighed by itself. The large one of the first is not
+        // worth writing again with the few that are left beside it.
+        let uneven = [[90].as_slice(), &[2; 59]].concat();
+        assert_eq!(joined(&uneven), [&uneven[1..30], &uneven[30..]]);
     }
 
     #[test]
