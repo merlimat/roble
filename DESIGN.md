@@ -2447,6 +2447,42 @@ a reader or a writer on the same core waits a slice rather than a merge. The
 unit is entries and not time, because §10 keeps a store off the clock, and a
 job that yielded on a timer would stop a seeded run replaying.
 
+The default unit is 512 entries. A merge costs about 150 ns an entry and 0.2 ns
+for each byte of it on a core of an Apple M-series machine, and the largest
+part of that is compressing the output: 85 us a slice with values of 64 bytes.
+It was 4,096, which took 0.65 ms there and **4 to 8 ms** on a busy server of
+2 x86 vCPUs. Yielding eight times as often costs a merge nothing that could be
+measured. Two things keep a slice near its unit's worth of work:
+
+- **An entry counts one more for each 512 bytes of its key and value.** Counted
+  as one, 4,096 entries of compressible 4 KiB values were a slice of up to
+  6.4 ms. Values that do not compress were bounded already, by the write each
+  mebibyte of output waits for.
+- **The output's Bloom filter is built in slices too**, 32 of its keys to an
+  entry of the unit. Its size depends on how many keys the table holds, so it
+  is built once the last is in, and in one piece that was 0.3 ms for the
+  100,000 records of 64 bytes in an 8 MiB table and 7 ms for the million in a
+  deep level's.
+
+**What a slice bounds is the wait of a task that is ready to run.** An I/O that
+completes, or a request that arrives, is noticed only when the runtime polls
+its driver, and the runtime decides how many slices go before that. Measured as
+the CPU time between two polls of the driver, half of it in stretches this long
+or shorter, beside one merge of 64-byte values and a loop of cached reads:
+
+| compio-executor | 4,096 | 512 |
+| --- | ---: | ---: |
+| 0.1.4 | 0.85 ms | 0.17 ms |
+| 0.1.5 | 2.1 ms | 2.1 ms |
+| 0.1.5, running a task that yields once a tick (mattisonchao/compio#4) | 0.63 ms | 0.08 ms |
+
+0.1.5 polls a task that wakes itself again in the same tick, up to 61 times, so
+a merge goes on until it waits for its own I/O, after about a mebibyte of
+output, whatever the unit. 0.1.4 does so once two tasks yield: with three
+merges on the thread it was 4.3 ms and 3.7 ms. So on either release the unit
+alone does not bound how long an I/O waits, and the 4 to 8 ms above becomes an
+eighth of that for one only with the executor's change.
+
 **The walk of the memtable a flush writes out is paced by the same unit**, and
 for the same reason once a flush runs beside the writes rather than inside
 one. A 64 MiB memtable is a few hundred thousand entries to read and encode,

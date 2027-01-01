@@ -371,6 +371,18 @@ impl TableWriter {
         )
     }
 
+    /// Builds the filter for up to `keys` more of the table's keys, and says
+    /// whether any are left ([`FilterBuilder::build`]).
+    ///
+    /// Building the filter is nearly all of what [`TableWriter::finish`] does
+    /// for a large table, and grows with its keys. A caller that shares its
+    /// thread calls this until it says no, doing something else in between,
+    /// once the last entry is added. One that does not leaves it to `finish`,
+    /// and the table is the same.
+    pub fn build_filter(&mut self, keys: usize) -> bool {
+        self.filter.as_mut().is_some_and(|f| f.build(keys))
+    }
+
     /// Finishes the table and returns the bytes not already taken.
     ///
     /// For a caller that never called [`TableWriter::take_ready`] that is the
@@ -396,7 +408,7 @@ impl TableWriter {
             Some(self.write_block(&block, false)?)
         };
 
-        let filter_handle = match self.filter.as_ref() {
+        let filter_handle = match self.filter.take() {
             Some(f) if !f.is_empty() => {
                 let block = f.finish();
                 Some(self.write_block(&block, false)?)

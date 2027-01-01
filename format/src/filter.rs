@@ -197,6 +197,9 @@ pub struct FilterBuilder {
     bits_per_key: usize,
     hashes: Vec<u32>,
     last: Option<u32>,
+    /// The block as far as [`FilterBuilder::build`] has got with it, and how
+    /// many of `hashes` are in it.
+    built: Option<(Vec<u8>, usize)>,
 }
 
 impl FilterBuilder {
@@ -206,6 +209,7 @@ impl FilterBuilder {
             bits_per_key: bits_per_key.max(1),
             hashes: Vec::new(),
             last: None,
+            built: None,
         }
     }
 
@@ -227,6 +231,52 @@ impl FilterBuilder {
         }
         self.hashes.push(h);
         self.last = Some(h);
+        // How many lines the block has depends on how many keys do.
+        self.built = None;
+    }
+
+    /// Puts up to `keys` more of the keys added into the block, and says
+    /// whether any are left.
+    ///
+    /// The block's size depends on how many keys it holds, so none of it can
+    /// be made before the last key is added, and a table of a million keys
+    /// has a million to put in at the end. This is for a caller that would
+    /// rather not do that in one go. [`FilterBuilder::finish`] does what is
+    /// left, which is all of it if this is never called, and the block is the
+    /// same either way. A key added after a call starts the block over.
+    pub fn build(&mut self, keys: usize) -> bool {
+        if self.hashes.is_empty() {
+            return false;
+        }
+        let (buf, done) = self.built.get_or_insert_with(|| {
+            let mut lines =
+                (self.hashes.len() * self.bits_per_key).div_ceil(CACHE_LINE_BITS as usize);
+            // Pebble forces an odd line count so that more of the hash decides
+            // which line a key lands in.
+            if lines.is_multiple_of(2) {
+                lines += 1;
+            }
+            let n_bytes = lines * CACHE_LINE_SIZE;
+            let mut buf = vec![0u8; n_bytes + 5];
+            buf[n_bytes] = probes_for(self.bits_per_key);
+            buf[n_bytes + 1..].copy_from_slice(&(lines as u32).to_le_bytes());
+            (buf, 0)
+        });
+        let probes = probes_for(self.bits_per_key);
+        let lines = ((buf.len() - 5) / CACHE_LINE_SIZE) as u32;
+        let end = done.saturating_add(keys).min(self.hashes.len());
+        for &h0 in &self.hashes[*done..end] {
+            let mut h = h0;
+            let delta = h.rotate_right(17);
+            let base = (h % lines) * CACHE_LINE_BITS;
+            for _ in 0..probes {
+                let bit = base + (h % CACHE_LINE_BITS);
+                buf[(bit / 8) as usize] |= 1 << (bit % 8);
+                h = h.wrapping_add(delta);
+            }
+        }
+        *done = end;
+        end < self.hashes.len()
     }
 
     /// Encodes the filter block.
@@ -239,39 +289,42 @@ impl FilterBuilder {
     /// would read it as excluding every key. The writer never calls this on an
     /// empty builder, and this is what keeps that from mattering if it ever
     /// does.
-    pub fn finish(&self) -> Vec<u8> {
-        if self.hashes.is_empty() {
-            return Vec::new();
-        }
-        let mut lines = (self.hashes.len() * self.bits_per_key).div_ceil(CACHE_LINE_BITS as usize);
-        // Pebble forces an odd line count so that more of the hash decides
-        // which line a key lands in.
-        if lines.is_multiple_of(2) {
-            lines += 1;
-        }
-        let n_bytes = lines * CACHE_LINE_SIZE;
-        let mut buf = vec![0u8; n_bytes + 5];
-        let probes = probes_for(self.bits_per_key);
-        let lines_u32 = lines as u32;
-        for &h0 in &self.hashes {
-            let mut h = h0;
-            let delta = h.rotate_right(17);
-            let base = (h % lines_u32) * CACHE_LINE_BITS;
-            for _ in 0..probes {
-                let bit = base + (h % CACHE_LINE_BITS);
-                buf[(bit / 8) as usize] |= 1 << (bit % 8);
-                h = h.wrapping_add(delta);
-            }
-        }
-        buf[n_bytes] = probes;
-        buf[n_bytes + 1..n_bytes + 5].copy_from_slice(&lines_u32.to_le_bytes());
-        buf
+    pub fn finish(mut self) -> Vec<u8> {
+        self.build(usize::MAX);
+        self.built.map_or_else(Vec::new, |(buf, _)| buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_built_in_pieces_is_the_one_built_at_once() {
+        let filled = |keys: std::ops::Range<u32>| {
+            let mut b = FilterBuilder::new(DEFAULT_BITS_PER_KEY);
+            keys.for_each(|i| b.add_key(&i.to_le_bytes()));
+            b
+        };
+        let whole = filled(0..1000).finish();
+
+        let mut pieces = filled(0..1000);
+        let mut calls = 1;
+        while pieces.build(300) {
+            calls += 1;
+        }
+        assert_eq!(calls, 4, "1000 keys, 300 at a time");
+        assert_eq!(pieces.finish(), whole);
+
+        // What is left is finish's, and a key added late starts it over.
+        let mut part = filled(0..999);
+        assert!(part.build(500));
+        part.add_key(&999u32.to_le_bytes());
+        assert!(part.build(500));
+        assert_eq!(part.finish(), whole);
+
+        assert!(!FilterBuilder::new(DEFAULT_BITS_PER_KEY).build(1));
+    }
 
     #[test]
     fn an_empty_filter_block_is_no_filter_but_a_short_one_is_refused() {

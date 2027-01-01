@@ -487,13 +487,14 @@ async fn build_table<D: Disk>(
         cursor.first(&held);
         cursor
     };
+    let mut pacer = crate::work::Pacer::new(unit);
     loop {
         let done = {
             let held = memtable.borrow();
-            let mut did = 0;
             while cursor.is_valid() {
                 let encoded = cursor.key(&held);
                 let key = InternalKey::decode(encoded)?;
+                let mut size = encoded.len();
                 if !written_any || key.user_key != written.as_slice() {
                     // The versions this one supersedes follow it, newest
                     // first, and a copy of the cursor reads them where they
@@ -515,7 +516,9 @@ async fn build_table<D: Disk>(
                             older.next(&held);
                         }
                     }
-                    writer.add(key, cursor.value(&held))?;
+                    let value = cursor.value(&held);
+                    size += value.len();
+                    writer.add(key, value)?;
                     if key.kind != as_written {
                         key::encode_into(key.user_key, key.seq_num, key.kind, &mut renamed);
                         bounds.saw_key(&renamed)?;
@@ -528,8 +531,7 @@ async fn build_table<D: Disk>(
                     written_any = true;
                 }
                 cursor.next(&held);
-                did += 1;
-                if did == unit {
+                if pacer.count(crate::work::entry(size)) {
                     break;
                 }
             }
@@ -551,8 +553,8 @@ async fn build_table<D: Disk>(
             break;
         }
         // A unit of zero is a caller asking to be left alone — a bulk load,
-        // a repair tool. The slice above never breaks on a count of zero, so
-        // it walks to the end in one pass and this line is never reached.
+        // a repair tool. The pacer never says such a unit is up, so the slice
+        // above walks to the end in one pass and this line is never reached.
         crate::work::yield_now().await;
     }
 
@@ -574,6 +576,8 @@ async fn build_table<D: Disk>(
         writer.add_range_deletion(&t.start, &t.end, t.seq_num)?;
         bounds.saw_range_deletion(t)?;
     }
+
+    crate::work::build_filter(&mut writer, &mut pacer).await;
 
     // Everything the walk did not take: the blocks still buffered, then the
     // index, the range-deletion and filter blocks, the properties, the

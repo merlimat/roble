@@ -83,13 +83,23 @@ async fn load(name: &str) -> (SimEnv, PathBuf) {
 
 /// Opens with `unit`, and leaves 300 keys in one L0 table to compact.
 async fn ready_to_compact(env: &SimEnv, dir: &Path, unit: u64) -> (roble::Db<SimFs>, u64) {
+    ready_to_compact_values(env, dir, unit, b"value").await
+}
+
+/// The same, with every key holding `value`.
+async fn ready_to_compact_values(
+    env: &SimEnv,
+    dir: &Path,
+    unit: u64,
+    value: &[u8],
+) -> (roble::Db<SimFs>, u64) {
     let db = roble::open_with(env, dir, Options::new().compaction_unit(unit))
         .await
         .expect("open");
     let mut batch = Batch::new();
     for i in 0..300 {
         batch
-            .put(format!("y{i:04}").as_bytes(), b"value")
+            .put(format!("y{i:04}").as_bytes(), value)
             .expect("put");
     }
     db.write_raw(&mut batch, true).await.expect("write");
@@ -215,6 +225,61 @@ async fn a_compaction_hands_the_thread_back_as_it_goes() {
         (6..=8).contains(&yields),
         "a merge of 300 keys at 50 to a unit is about six slices, not {yields}"
     );
+}
+
+#[compio::test]
+async fn large_values_make_no_longer_slices() {
+    // An entry is one unit of work and another for each 512 bytes of it, so
+    // 300 of 4 KiB are 9 units each and 54 slices of 50 where 300 small ones
+    // are six. Compressible, because a merge writes to the disk each time it
+    // has a megabyte of *compressed* output, and values that shrink to
+    // nothing are the ones that never bring that about.
+    let value = [b'v'; 4096];
+    let (env, dir) = load("db-twin-a").await;
+    let (db, table) = ready_to_compact_values(&env, &dir, 50, &value).await;
+    let (outputs, yields) = drive(db.compact(0, &[table]));
+    outputs.expect("compact");
+    assert!(
+        (45..=55).contains(&yields),
+        "a merge of 300 keys of 4 KiB at 50 to a unit is about 50 slices, not {yields}"
+    );
+
+    // The walk of a memtable counts them the same way.
+    let (env, dir) = load("db-twin-a").await;
+    let db = ready_to_flush(&env, &dir, 50).await;
+    let mut batch = Batch::new();
+    for i in 0..300 {
+        batch
+            .put(format!("y{i:04}").as_bytes(), &value)
+            .expect("put");
+    }
+    db.write_raw(&mut batch, true).await.expect("write");
+    let (flushed, yields) = drive(db.flush());
+    flushed.expect("flush").expect("a table");
+    // The 300 small values under them are superseded, and count one each.
+    assert!(
+        (50..=62).contains(&yields),
+        "a walk of 300 keys of 4 KiB at 50 to a unit is about 56 slices, not {yields}"
+    );
+}
+
+#[compio::test]
+async fn a_tables_filter_is_built_in_slices_too() {
+    // The filter is built once the last key is in, which for a large table
+    // is as long as many slices of the merge. At one entry to a unit the
+    // entries account for 300 yields at most, and the filter's 300 keys, 32
+    // to a slice, for the nine past them.
+    let (env, dir) = load("db-twin-a").await;
+    let (db, table) = ready_to_compact(&env, &dir, 1).await;
+    let (outputs, yields) = drive(db.compact(0, &[table]));
+    outputs.expect("compact");
+    assert_eq!(yields, 309, "300 entries and nine gaps in the filter");
+
+    let (env, dir) = load("db-twin-a").await;
+    let db = ready_to_flush(&env, &dir, 1).await;
+    let (flushed, yields) = drive(db.flush());
+    flushed.expect("flush").expect("a table");
+    assert_eq!(yields, 308, "299 gaps in the walk and nine in the filter");
 }
 
 #[compio::test]

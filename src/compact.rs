@@ -886,6 +886,9 @@ async fn merge<D: Disk>(
             }
         }
 
+        // What the pacer is told of this entry. A dropped one counts its key
+        // and not its value, which is never read.
+        let mut size = encoded.len();
         if newest && keep(user, k.seq_num, k.kind, &tombstones, below) {
             // The break comes *before* the key rather than after, so the
             // span that closes ends at a key the next table holds and the
@@ -898,13 +901,15 @@ async fn merge<D: Disk>(
             // whatever the size, and so is each of several: a range deletion
             // may lie between two of them.
             while let Some(stays) = staying.next_if(|stays| stays.as_slice() < user) {
-                open.end_at(stays, &written, compression, &mut write)
+                open.end_at(stays, &written, compression, &mut pacer, &mut write)
                     .await?;
             }
             if open.writer.estimated_size() >= target_bytes && !open.is_empty() {
-                open.end_at(user, &written, compression, &mut write).await?;
+                open.end_at(user, &written, compression, &mut pacer, &mut write)
+                    .await?;
             }
             iters[w].value_into(&mut value).await?;
+            size += value.len();
             held.clear();
             held.extend_from_slice(encoded);
             held_kind = k.kind;
@@ -919,7 +924,7 @@ async fn merge<D: Disk>(
             let spent = write(Chunk::More(open.writer.take_ready())).await?;
             open.writer.reuse(spent);
         }
-        pacer.did(1).await;
+        pacer.did(crate::work::entry(size)).await;
     }
 
     if holding {
@@ -928,10 +933,10 @@ async fn merge<D: Disk>(
     // Past the last key there may still be range deletions to write, with
     // tables that stay before, between and after them.
     for stays in staying {
-        open.end_at(stays, &written, compression, &mut write)
+        open.end_at(stays, &written, compression, &mut pacer, &mut write)
             .await?;
     }
-    if let Some((bytes, bounds, entries)) = open.finish(&written, None)? {
+    if let Some((bytes, bounds, entries)) = open.finish(&written, None, &mut pacer).await? {
         // Nothing left to hand the buffer on to: this was the last output.
         let _ = write(Chunk::Last(bytes, bounds, entries)).await?;
     }
@@ -980,6 +985,7 @@ impl Output {
         end: &[u8],
         tombstones: &[Tombstone],
         compression: Codec,
+        pacer: &mut crate::work::Pacer,
         write: &mut impl AsyncFnMut(Chunk) -> Result<Vec<u8>>,
     ) -> Result<()> {
         let start = self.start.as_deref();
@@ -989,7 +995,9 @@ impl Output {
         }
         let next = Output::new(Some(end.to_vec()), compression)?;
         let finished = std::mem::replace(self, next);
-        if let Some((bytes, bounds, entries)) = finished.finish(tombstones, Some(end))? {
+        if let Some((bytes, bounds, entries)) =
+            finished.finish(tombstones, Some(end), pacer).await?
+        {
             // To the table that has just been started: the buffer the last
             // one's bytes went to the disk in is the one this one's want
             // (`TableWriter::reuse`).
@@ -1005,10 +1013,11 @@ impl Output {
     /// what makes the two tables meet at one user key rather than overlap
     /// across it: this table's largest key becomes the exclusive sentinel at
     /// `end`, and the next table's smallest is `end` itself.
-    fn finish(
+    async fn finish(
         mut self,
         tombstones: &[Tombstone],
         end: Option<&[u8]>,
+        pacer: &mut crate::work::Pacer,
     ) -> Result<Option<(Vec<u8>, Bounds, u64)>> {
         let mut wrote = self.points > 0;
         for t in tombstones {
@@ -1024,6 +1033,7 @@ impl Output {
             return Ok(None);
         }
         let entries = self.points as u64;
+        crate::work::build_filter(&mut self.writer, pacer).await;
         // The whole table in one buffer, which is what `finish` gives a
         // caller that took nothing as it went. A flush streams instead
         // (`crate::flush`), and this could: the writer holds no finished

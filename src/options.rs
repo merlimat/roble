@@ -291,6 +291,10 @@ impl<F: Fs> Options<F> {
     /// waiting, and both run beside the writes rather than inside one, which
     /// is what makes the pacing load-bearing.
     ///
+    /// An entry counts for one, and for one more with each 512 bytes of its
+    /// key and value, so that large values do not make a long slice. The
+    /// default is 512.
+    ///
     /// Zero goes straight through, which is what a caller wants when
     /// nothing else shares the thread — a bulk load, a repair tool — and what
     /// nothing else should want: a job that does not yield stops every

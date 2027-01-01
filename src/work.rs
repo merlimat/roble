@@ -25,24 +25,60 @@
 //! **A unit is work, not time.** The pacer counts entries, not milliseconds,
 //! because §10 keeps a store off the clock, and a job that yielded on a timer
 //! would stop a seeded run replaying. Counting
-//! what was done gives the same slices every run, on every machine.
+//! what was done gives the same slices every run, on every machine. A large
+//! value counts as more than one entry ([`entry`]), since what it takes to
+//! compress and checksum it is work too, and a table's filter, which can only
+//! be built once its last key is in, is built in slices of its own
+//! ([`build_filter`]).
 //!
 //! Yielding is not free — it is a wake and a trip back through the executor —
 //! so the unit is large enough that the trip is noise against the merging
 //! either side of it, and small enough that nothing waits long. What it is
-//! *not* is a guarantee: a unit of 4096 entries takes as long as 4096 entries
-//! take, and a store with enormous values will see longer slices than one
-//! with small ones. The number a caller can set is the lever for that.
+//! *not* is a guarantee: a unit takes as long as its work takes, which on a
+//! slow or busy core is several times what it is on a fast one. The number a
+//! caller can set is the lever for that.
 
 use std::future::poll_fn;
 use std::task::Poll;
 
+use roble_format::sst::TableWriter;
+
 /// How many entries a merge, or the walk of a memtable, gets through before
 /// it offers the thread back.
 ///
-/// Roughly a few hundred microseconds of either for Oxia's shape — small
-/// records, and values of a few hundred bytes.
-pub const COMPACTION_UNIT: u64 = 4096;
+/// Measured on one core of an Apple M-series machine, a merge of 64-byte
+/// values gets through 512 entries in about 85 us of CPU, and 4,096 of them
+/// took 0.65 ms. On a busy 2-vCPU x86 server those 4,096 took 4 to 8 ms.
+/// Compressing the output is the largest part of it. Yielding eight times as
+/// often made no difference to what a whole merge costs that could be
+/// measured.
+///
+/// This is how long a task that is ready to run waits. How long a completed
+/// I/O does is up to the runtime as well: compio-executor 0.1.5 runs up to 61
+/// slices before it polls the driver, which hides the unit from an I/O
+/// altogether, and 0.1.4 does with more than one merge on the thread
+/// (DESIGN.md §9).
+pub const COMPACTION_UNIT: u64 = 512;
+
+/// How many bytes of key and value cost a merge about what an entry does
+/// before its bytes are counted.
+///
+/// Measured with values of 64 bytes to 4 KiB: about 150 ns an entry, and
+/// another 0.2 ns for each byte of it that is compressed and checksummed.
+const ENTRY_BYTES: usize = 512;
+
+/// How many keys go into a filter in about the time a merge takes over one
+/// entry, on the low side: 3 ns a key against 150 ns.
+const FILTER_KEYS: u64 = 32;
+
+/// What an entry with `bytes` of key and value counts for: one, and one more
+/// for each [`ENTRY_BYTES`] of it.
+///
+/// So a unit is a number of entries while they are small, and is bounded in
+/// bytes when they are not.
+pub(crate) fn entry(bytes: usize) -> u64 {
+    1 + (bytes / ENTRY_BYTES) as u64
+}
 
 /// Counts work done, and yields each time a unit of it is.
 pub(crate) struct Pacer {
@@ -57,16 +93,37 @@ impl Pacer {
         Pacer { unit, done: 0 }
     }
 
+    /// Takes account of one more piece of work, and says whether a unit is
+    /// up. For a caller that has something to put down before it yields.
+    pub(crate) fn count(&mut self, work: u64) -> bool {
+        self.done += work;
+        let up = self.unit != 0 && self.done >= self.unit;
+        if up {
+            self.done = 0;
+        }
+        up
+    }
+
     /// Takes account of one more piece of work, yielding if a unit is up.
     pub(crate) async fn did(&mut self, work: u64) {
-        if self.unit == 0 {
-            return;
-        }
-        self.done += work;
-        if self.done >= self.unit {
-            self.done = 0;
+        if self.count(work) {
             yield_now().await;
         }
+    }
+}
+
+/// Builds the filter of a table whose last entry is in, a slice at a time.
+///
+/// Left to `TableWriter::finish` it is one piece of work that grows with the
+/// table: 0.3 ms for the 100,000 small records of an 8 MiB table, and 7 ms
+/// for the million of a deep level's.
+pub(crate) async fn build_filter(writer: &mut TableWriter, pacer: &mut Pacer) {
+    if pacer.unit == 0 {
+        return;
+    }
+    let keys = usize::try_from(pacer.unit.saturating_mul(FILTER_KEYS)).unwrap_or(usize::MAX);
+    while writer.build_filter(keys) {
+        pacer.did(pacer.unit).await;
     }
 }
 
