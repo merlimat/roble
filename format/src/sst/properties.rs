@@ -88,6 +88,12 @@ impl Properties {
         self.uvarint("rocksdb.num.entries")
     }
 
+    /// `rocksdb.deleted.keys`: the table's deletions of every kind, range
+    /// deletions among them, as Pebble's `NumDeletions` counts them.
+    pub fn num_deletions(&self) -> Result<Option<u64>> {
+        self.uvarint("rocksdb.deleted.keys")
+    }
+
     /// `rocksdb.comparator`, which must be the bytewise one (DESIGN.md §3).
     pub fn comparer_name(&self) -> Option<&str> {
         self.string("rocksdb.comparator")

@@ -111,6 +111,7 @@ are outstanding. A `get` on one counts as the store's does: in
 | `roble.compaction.tables` | counter | `{table}` | Tables that compactions read and wrote |
 | `roble.compaction.io` | counter | By | Bytes that compactions read and wrote |
 | `roble.compaction.dropped` | counter | `{table}` | Tables a range deletion above them hid entirely, which compactions dropped unread |
+| `roble.compaction.moved` | counter | `{table}` | Tables that met nothing in the level below, which compactions moved there unread |
 
 A compaction a flush ran for itself is a compaction like any other: it counts in
 `roble.compactions`, and its time is `roble.compaction.duration` and not part of
@@ -120,6 +121,10 @@ So does one that only drops the tables a range deletion hides whole, Pebble's
 delete-only compaction. It reads and writes no table, so it moves neither
 `roble.compaction.tables` nor `roble.compaction.io`; what it took out is
 `roble.compaction.dropped`.
+
+And so does one that moves a table which meets nothing in the level below
+it, Pebble's move compaction. No table is read or written for it either, and
+the table it moved is `roble.compaction.moved`.
 
 **Write amplification** is every byte written over the bytes a flush had to write:
 

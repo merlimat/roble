@@ -123,6 +123,13 @@ pub struct OpenTable<D: Disk> {
     /// store that wants an estimate of the records it holds gets this one
     /// free, for every table something has had reason to open.
     pub entries: Option<u64>,
+    /// How many deletions its properties block says it holds, of single keys
+    /// and of ranges together, when it says.
+    ///
+    /// A table with none is the same table wherever it is written again, so
+    /// a compaction that would only write it again moves it
+    /// (`crate::compact`).
+    pub(crate) deletions: Option<u64>,
 }
 
 /// Which table, and how much of it is in memory.
@@ -269,6 +276,7 @@ impl<D: Disk> OpenTable<D> {
         };
 
         let entries = properties.num_entries()?;
+        let deletions = properties.num_deletions()?;
         // Counted here and nowhere else, so that the count exists for
         // exactly as long as the reader does: a table whose open failed
         // above was never built and has nothing to give back.
@@ -278,6 +286,7 @@ impl<D: Disk> OpenTable<D> {
         Ok(OpenTable {
             file_num,
             entries,
+            deletions,
             disk,
             footer,
             index,

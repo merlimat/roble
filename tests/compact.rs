@@ -2902,3 +2902,120 @@ async fn range_deletions_past_the_last_key_go_round_the_l1_tables_that_stay() {
         ]
     );
 }
+
+/// A store with `k00..k03` in one table of L1, and that table's number.
+async fn one_table_in_l1(
+    env: &SimEnv,
+    dir: &Path,
+    options: Options<SimFs>,
+) -> (roble::Db<SimFs>, u64) {
+    let options = options
+        .create_if_missing(true)
+        .disable_automatic_compactions(true);
+    let db = roble::open_with(env, dir, options).await.expect("create");
+    let mut batch = Batch::new();
+    for i in 0..4 {
+        batch.put(format!("k{i:02}").as_bytes(), b"v").expect("put");
+    }
+    let flushed = flush_batch(&db, &mut batch).await;
+    let table = one_output(db.compact(0, &[flushed]).await.expect("compact into L1"));
+    // A table out of L0 is written again, in the size and the compression
+    // of the levels below.
+    assert_ne!(table, flushed);
+    (db, table)
+}
+
+/// A table that meets nothing in the level below and holds no deletion goes
+/// there as it is: the same file under the same number, level after level,
+/// with no table written or removed and no file number spent. Pebble's move
+/// compaction. A crash and a reopen find it where it was moved to.
+#[compio::test]
+async fn a_table_that_meets_nothing_below_is_moved_and_not_written_again() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    {
+        let (db, table) = one_table_in_l1(&env, &dir, Options::new()).await;
+        let files = table_files(&env, &dir).await;
+        let next = db.versions().next_file_num;
+
+        for into in 2..=6 {
+            let moved = db.compact(into - 1, &[table]).await.expect("compact");
+            assert_eq!(moved, [table], "into L{into}");
+            assert_eq!(level(&db, into - 1), Vec::<u64>::new());
+            assert_eq!(level(&db, into), [table]);
+        }
+        assert_eq!(table_files(&env, &dir).await, files, "the same files");
+        assert_eq!(db.versions().next_file_num, next, "and no number spent");
+        assert_eq!(contents(&db).await, keys(0..4));
+    }
+
+    env.sim().crash();
+    let db = open_unscheduled(&env, &dir).await;
+    assert_eq!(level(&db, 6).len(), 1, "the moves were recorded");
+    assert_eq!(contents(&db).await, keys(0..4));
+}
+
+/// A table that holds a deletion is merged though nothing in the level below
+/// meets it: a merge into a level with nothing under the table drops the
+/// deletion, and a table moved with it would keep it.
+///
+/// `k01` sits in L3, which is what keeps a deletion of it in the table a
+/// compaction out of L0 writes, so that L1 holds a table with one.
+#[compio::test]
+async fn a_table_that_holds_a_deletion_is_merged_though_nothing_below_meets_it() {
+    type Deletes = fn(&mut Batch);
+    let of_a_key: Deletes = |batch| batch.delete(b"k01").expect("delete");
+    let of_a_range: Deletes = |batch| batch.delete_range(b"k01", b"k02").expect("delete range");
+    for deletes in [of_a_key, of_a_range] {
+        let env = SimEnv::new();
+        let dir = PathBuf::from("/db");
+        let db = create_unscheduled(&env, &dir).await;
+        let mut deep = Batch::new();
+        deep.put(b"k01", b"old").expect("put");
+        settle(&db, &mut deep, 3).await;
+
+        let mut batch = Batch::new();
+        batch.put(b"k00", b"v").expect("put");
+        deletes(&mut batch);
+        let flushed = flush_batch(&db, &mut batch).await;
+        let table = one_output(db.compact(0, &[flushed]).await.expect("compact into L1"));
+        assert_eq!(level(&db, 2), Vec::<u64>::new(), "nothing in L2 to meet");
+
+        let written = one_output(db.compact(1, &[table]).await.expect("compact into L2"));
+        assert_ne!(written, table, "written again, not moved");
+        assert_eq!(level(&db, 2), [written]);
+        assert_eq!(contents(&db).await, keys(0..1));
+    }
+}
+
+/// The store's own compaction moves a table too: L1 is over its allowance,
+/// the picker takes its table, and L2 holds nothing.
+#[compio::test]
+async fn a_table_the_picker_takes_is_moved_if_nothing_below_meets_it() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let (db, table) = one_table_in_l1(&env, &dir, Options::new().lbase_max_bytes(1)).await;
+    let files = table_files(&env, &dir).await;
+
+    assert_eq!(db.compact_once().await.expect("compact"), [table]);
+    assert_eq!(level(&db, 2), [table]);
+    assert_eq!(table_files(&env, &dir).await, files);
+}
+
+/// A snapshot made before a move reads the table as the store does after
+/// it: the file is the one both versions name.
+#[compio::test]
+async fn a_snapshot_reads_a_table_moved_after_it_was_made() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let (db, table) = one_table_in_l1(&env, &dir, Options::new()).await;
+    let snapshot = db.snapshot().expect("snapshot");
+
+    assert_eq!(db.compact(1, &[table]).await.expect("compact"), [table]);
+    for key in [&b"k00"[..], b"k03"] {
+        let through = snapshot.get(key, Comparison::Equal).await.expect("get");
+        assert_eq!(through.map(|f| f.value), Some(b"v".to_vec()));
+        let now = db.get(key, Comparison::Equal).await.expect("get");
+        assert_eq!(now.map(|f| f.value), Some(b"v".to_vec()));
+    }
+}

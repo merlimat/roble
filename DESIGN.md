@@ -2284,6 +2284,39 @@ simulated filesystem over 4,000,000 small records so loaded, with a
 notification for every 20: in the next million overwrites, compactions wrote
 5.8 bytes for each byte flushed, where they had written 11.6.
 
+**A table that meets nothing in the level below is moved there, not
+merged.** The table a level gives up is the one with the smallest share of
+overlap below, and often that share is nothing: while a level fills the one
+under it holds little, and keys written in order never meet what went down
+before them. A merge of such a table read it, decoded it, and encoded,
+compressed and wrote the same table again under a new number. Now the edit
+takes the table out of its level and puts it in the next, the file where it
+was: Pebble's move compaction, and RocksDB's trivial move. No block of it is
+read and nothing is written, its reader stays open, and the blocks of it the
+cache holds go on serving it, where a table written again came back cold.
+
+Two kinds of table are merged as before:
+
+- **One that holds a deletion**, of a key or of a range, which its properties
+  count. A merge into a level with nothing under the table drops the
+  deletion, and a table moved with it would keep it until something else
+  wrote the table again. A move would still be sound: nothing of the version
+  changes but the level the table is in, where it overlaps nothing, and all
+  that was above it is above it still.
+- **A table of L0**, which is a whole memtable and uncompressed, where the
+  levels below hold tables of their own size in their own compression.
+
+Over a load of six million records and the settle after it, compactions read
+2,049 MiB before and 1,469 MiB now, with 168 tables moved and the store the
+same size at the end; over 1.4 million records, 334 MiB and 197 MiB, with 34
+moved. Load and settle together spend 0.88 of the CPU a record over the six
+million, 0.84 over the 1.4 million and 0.94 at a 4 MiB memtable, and the
+settle of the six million takes 2.1 s where it took 2.9 (`bench/`, one core
+and 512 MiB, five rounds beside two copies of the store before). Where writes
+land all over a store whose levels are full there is little to move: in
+Oxia's mix and in YCSB A at a 4 MiB memtable it is a twentieth of what
+compactions read, and their CPU an operation did not move.
+
 **A table of L1 that costs more to keep than to move goes before any other.**
 Every compaction out of L0 writes the L1 tables it has keys for again, and the
 share below says nothing of that. As overwrites go on, L2 comes to hold

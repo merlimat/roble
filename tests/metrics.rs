@@ -443,6 +443,36 @@ async fn a_drop_counts_the_tables_it_dropped_unread() {
     assert_eq!(moved("roble.compaction.tables"), 0, "{after:?}");
 }
 
+/// A move of a table that meets nothing below counts as a compaction, and
+/// the table in `roble.compaction.moved`; no table is read or written for
+/// it, so `roble.compaction.io` and `roble.compaction.tables` do not move.
+#[compio::test]
+async fn a_move_counts_the_table_it_moved_unread() {
+    let (options, tag) = metered("move");
+    let env = SimEnv::new();
+    let options = options
+        .create_if_missing(true)
+        .disable_automatic_compactions(true);
+    let db = roble::open_with(&env, &PathBuf::from("/db"), options)
+        .await
+        .expect("create");
+    let mut batch = Batch::new();
+    batch.put(b"a1", b"v").expect("put");
+    db.write_raw(&mut batch, true).await.expect("write");
+    let table = db.flush().await.expect("flush").expect("a table");
+    let l1 = db.compact(0, &[table]).await.expect("compact into L1");
+
+    let before = collected(reader(), &tag);
+    assert_eq!(db.compact(1, &l1).await.expect("compact into L2"), l1);
+    let after = collected(reader(), &tag);
+    let grew =
+        |name: &str| after.get(name).copied().unwrap_or(0) - before.get(name).copied().unwrap_or(0);
+    assert_eq!(grew("roble.compaction.moved"), 1, "{after:?}");
+    assert_eq!(grew("roble.compactions"), 1, "{after:?}");
+    assert_eq!(grew("roble.compaction.io"), 0, "{after:?}");
+    assert_eq!(grew("roble.compaction.tables"), 0, "{after:?}");
+}
+
 /// A table of L1 that a compaction out of L0 leaves where it is counts
 /// neither among the tables and bytes the compaction read nor among those it
 /// wrote.

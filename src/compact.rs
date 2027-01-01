@@ -80,7 +80,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use roble_format::block::Codec;
-use roble_format::manifest::{NUM_LEVELS, VersionEdit};
+use roble_format::manifest::{NUM_LEVELS, NewTable, VersionEdit};
 use roble_format::rangedel::{self, Tombstone};
 use roble_format::sst::{TableWriter, WriterOptions};
 use roble_format::{InternalKey, key};
@@ -230,6 +230,11 @@ impl<F: Fs> Db<F> {
         // the edit takes out of the version.
         let (inputs, staying) = self.touched(output_level, claimed).await?;
 
+        // A table a merge would only write again is moved, not merged.
+        if let Some(table) = self.movable(&inputs).await? {
+            return self.move_down(output_level, table).await;
+        }
+
         self.store.metrics.compaction_tables[0].add(inputs.len() as u64);
         self.store.metrics.compaction_io[0].add(inputs.iter().map(|(_, m)| m.size).sum());
         let mut tables = Vec::new();
@@ -347,6 +352,73 @@ impl<F: Fs> Db<F> {
         self.recount_records();
 
         Ok(edit.new_tables.iter().map(|t| t.file_num).collect())
+    }
+
+    /// The one table a compaction was to read, if a merge would only write
+    /// the same table again a level down.
+    ///
+    /// That is a table below L0 that nothing in the next level joined, so the
+    /// merge would have no other key to put beside its own, and that holds
+    /// no deletion, so the merge would have none to drop: a table keeps one
+    /// version of a key, and only a deletion or what it hides is ever left
+    /// out. Its properties say whether it holds any, a point deletion or a
+    /// range's, and one that does not say is merged.
+    ///
+    /// A move is sound for any table that meets nothing below. Nothing in
+    /// the version changes but the level it is in, where it overlaps no
+    /// table, and everything above it is as much above it as before. The
+    /// deletions are why it is not made for every such table: a merge into
+    /// a level with nothing under the table drops them, and a table moved
+    /// with them would keep them until something else wrote it again.
+    ///
+    /// Not out of L0. A table there is a whole memtable and uncompressed,
+    /// and the levels below hold tables of their own size in their own
+    /// compression (§8), which a table is given by being written there.
+    async fn movable<'t>(&self, inputs: &'t [(u32, TableMeta)]) -> Result<Option<&'t TableMeta>> {
+        let [(level, table)] = inputs else {
+            return Ok(None);
+        };
+        if *level == 0 {
+            return Ok(None);
+        }
+        let holds_none = self.open_table(table.file_num).await?.deletions == Some(0);
+        Ok(holds_none.then_some(table))
+    }
+
+    /// Moves `table` into `output_level` from the level above it: an edit
+    /// that takes it out of the one and puts it in the other, with the file
+    /// where it was. Pebble's move compaction, and RocksDB's trivial move.
+    ///
+    /// Nothing is read or written, so it counts in neither
+    /// `roble.compaction.tables` nor `roble.compaction.io`, and no file
+    /// number is spent. The table's reader, and the blocks of it the cache
+    /// holds, go on serving it: they are the file's, whatever its level.
+    ///
+    /// Returns the table's number, as a merge returns its outputs'.
+    async fn move_down(&self, output_level: u32, table: &TableMeta) -> Result<Vec<u64>> {
+        let change = self.changes().begin().await;
+        let edit = VersionEdit {
+            comparer_name: None,
+            min_unflushed_log_num: None,
+            obsolete_prev_log_num: None,
+            next_file_num: None,
+            last_seq_num: Some(self.last_seq_num()),
+            deleted_tables: vec![(output_level - 1, table.file_num)],
+            new_tables: vec![NewTable {
+                level: output_level,
+                file_num: table.file_num,
+                size: table.size,
+                smallest: table.smallest.clone(),
+                largest: table.largest.clone(),
+                smallest_seq_num: table.smallest_seq_num,
+                largest_seq_num: table.largest_seq_num,
+                marked_for_compaction: table.marked_for_compaction,
+                creation_time: table.creation_time,
+            }],
+        };
+        self.installed(&edit, &change).await?;
+        self.store.metrics.compaction_moved.add(1);
+        Ok(vec![table.file_num])
     }
 
     /// Of the tables `claimed` for a compaction, the ones it reads, and the
