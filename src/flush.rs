@@ -640,14 +640,28 @@ impl Bounds {
     /// The comparison can fail, and when it does this says so rather than
     /// guessing: a bound chosen from a comparison that did not work is a
     /// table that lies about what it holds, and every reader believes it.
+    ///
+    /// A table's keys come in order, so every one after the first is past
+    /// the largest so far, and this is what each of them costs. Such a key
+    /// takes the largest's place in the buffer that one was in, and is not
+    /// weighed against the smallest, which the largest was not below.
     pub(crate) fn saw_key(&mut self, encoded: &[u8]) -> Result<()> {
-        match &self.smallest {
-            Some(s) if key::compare(encoded, s)?.is_ge() => {}
-            _ => self.smallest = Some(encoded.to_vec()),
+        match &mut self.largest {
+            Some(largest) if key::compare(encoded, largest)?.is_gt() => {
+                largest.clear();
+                largest.extend_from_slice(encoded);
+                return Ok(());
+            }
+            Some(_) => {}
+            None => self.largest = Some(encoded.to_vec()),
         }
-        match &self.largest {
-            Some(l) if key::compare(encoded, l)?.is_le() => {}
-            _ => self.largest = Some(encoded.to_vec()),
+        match &mut self.smallest {
+            Some(smallest) if key::compare(encoded, smallest)?.is_lt() => {
+                smallest.clear();
+                smallest.extend_from_slice(encoded);
+            }
+            Some(_) => {}
+            None => self.smallest = Some(encoded.to_vec()),
         }
         Ok(())
     }
@@ -699,5 +713,42 @@ impl Bounds {
             marked_for_compaction: false,
             creation_time: 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The smallest and the largest key of `keys`, as a table's bounds take
+    /// them in that order.
+    fn bounds_of(keys: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+        let mut bounds = Bounds::default();
+        for key in keys {
+            bounds.saw_key(key).expect("a key");
+        }
+        let table = bounds.into_new_table(0, 1).expect("bounds");
+        (table.smallest, table.largest)
+    }
+
+    #[test]
+    fn the_bounds_are_the_least_and_the_greatest_key_in_whatever_order_they_come() {
+        // A table's point keys come in order, which is the case kept cheap.
+        // The ends of its range deletions come after them and sort anywhere,
+        // so the other orders have to come to the same bounds.
+        let key = |user: &[u8], seq_num| key::encode(user, seq_num, Kind::Set);
+        let sorted = [key(b"a", 9), key(b"a", 4), key(b"b", 7), key(b"c", 1)];
+        let ends = (sorted[0].clone(), sorted[3].clone());
+        assert_eq!(bounds_of(&sorted), ends);
+
+        let mut backwards = sorted.to_vec();
+        backwards.reverse();
+        assert_eq!(bounds_of(&backwards), ends);
+
+        let from_the_middle = [2, 0, 3, 1, 2, 0, 3].map(|at| sorted[at].clone());
+        assert_eq!(bounds_of(&from_the_middle), ends);
+
+        let one = (sorted[1].clone(), sorted[1].clone());
+        assert_eq!(bounds_of(&sorted[1..2]), one);
     }
 }

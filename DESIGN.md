@@ -2406,6 +2406,40 @@ size for that level and taking the worst, as Pebble's does. Compatibility
 constrains the files a compaction produces, not when it runs or what it picks,
 so the picker is roble's own and can be simpler than Pebble's to start.
 
+**Where a merge's CPU goes, and what building a table no longer costs.**
+Settling a store of six million records on one core, the merge is 87% of the
+CPU. Of all of it, Snappy's encoder is 29%, a tenth of that clearing its own
+table for each block; building the output's blocks 12%; the reads and writes
+12%; reading the inputs 8%; the tables' bounds 6%; checksums 3% (`bench/`, one
+core and 512 MiB).
+
+Building the table cost more than the file asks for. Every entry had its key
+encoded into a buffer made for it and copied twice more, was compared twice
+with the key before it, and was compared with both of the table's bounds,
+which took a fresh copy of it as the larger. The prefix it shares with the
+key before was counted a byte at a time, and each block was copied once more
+to be handed to the compressor. Now:
+
+- **A key is encoded once**, into a buffer that changes places with the last
+  key's, and a block's separator is the last key added, not a copy kept for
+  it.
+- **One comparison with the key before** says both that the key is in order
+  and whether it is another version of that one.
+- **The shared prefix is counted eight bytes at a time.**
+- **A block goes from its builder to the table's bytes** with no copy between.
+- **A key past the largest bound**, as every key of a table is after the
+  first, takes that bound's place in its buffer and is not weighed against
+  the smallest.
+
+The tables are the same bytes, and a test pins them. Load and settle together
+spend 0.92 to 0.94 of the CPU a record over six million records, 0.90 over
+1.4 million at a 4 MiB memtable and 0.95 at 64 MiB, and the settle of the
+six million alone 0.88 to 0.94 (five rounds beside two copies of the store
+before, twice). The mixes
+moved less than their own noise, but for YCSB A at a 4 MiB memtable, which
+ran at 0.94 to 0.95. What is left in a merge is mostly not the writer's: the
+encoder, and the merge's own copies of each key and value.
+
 **Where it runs.** On the owning thread, cooperatively, paced in **units of
 work** exactly as encina paces a large merge: a compaction merges a slice, yields
 to the executor, and resumes. The reasons are encina's reasons: no locks, no

@@ -139,8 +139,13 @@ pub struct TableWriter {
     taken: u64,
     data: BlockBuilder,
     index: BlockBuilder,
+    /// The last key added, encoded: what the next one has to sort after, and
+    /// the separator of the data block it closed, if it was a block's last.
     prev_key: Vec<u8>,
-    block_last_key: Vec<u8>,
+    /// Where the key being added is encoded. It and `prev_key` change places
+    /// once the key is in, so a key is encoded once and no buffer is made
+    /// for it.
+    key: Vec<u8>,
     num_entries: u64,
     num_data_blocks: u64,
     num_deletions: u64,
@@ -165,7 +170,7 @@ impl TableWriter {
             data: BlockBuilder::new(DEFAULT_RESTART_INTERVAL),
             index: BlockBuilder::new(INDEX_RESTART_INTERVAL),
             prev_key: Vec::new(),
-            block_last_key: Vec::new(),
+            key: Vec::new(),
             num_entries: 0,
             num_data_blocks: 0,
             num_deletions: 0,
@@ -195,19 +200,17 @@ impl TableWriter {
             ));
         }
 
-        let mut encoded = Vec::with_capacity(key.user_key.len() + TRAILER_LEN);
-        encoded.extend_from_slice(key.user_key);
-        let trailer = (key.seq_num << 8) | u64::from(key.kind.to_byte());
-        encoded.extend_from_slice(&trailer.to_le_bytes());
-
-        self.check_order(&encoded, key)?;
-
         // Under the bytewise comparer Split is the whole key, so "same prefix"
         // means the same user key.
-        let same_key_prefix = prev_user_key(&self.prev_key) == Some(key.user_key);
+        let same_key_prefix = self.check_order(key)?;
+
+        self.key.clear();
+        self.key.extend_from_slice(key.user_key);
+        let trailer = (key.seq_num << 8) | u64::from(key.kind.to_byte());
+        self.key.extend_from_slice(&trailer.to_le_bytes());
 
         if !self.data.is_empty()
-            && self.data.estimated_size() + entry_cost(&encoded, value) > self.opts.block_size
+            && self.data.estimated_size() + entry_cost(&self.key, value) > self.opts.block_size
         {
             self.flush_data_block()?;
         }
@@ -218,9 +221,9 @@ impl TableWriter {
         } else {
             None
         };
-        let max_shared = max_shared_len(FORMAT, &self.prev_key, &encoded);
+        let max_shared = max_shared_len(FORMAT, &self.prev_key, &self.key);
         self.data
-            .add(&encoded, value, max_shared, value_prefix, same_key_prefix);
+            .add(&self.key, value, max_shared, value_prefix, same_key_prefix);
 
         // maybeAddToFilter hashes key[:Split(key)], which under the bytewise
         // comparer is the whole user key, and only for point keys.
@@ -229,7 +232,7 @@ impl TableWriter {
         }
 
         self.num_entries += 1;
-        self.raw_key_size += encoded.len() as u64;
+        self.raw_key_size += self.key.len() as u64;
         self.raw_value_size += value.len() as u64;
         if matches!(
             key.kind,
@@ -237,10 +240,7 @@ impl TableWriter {
         ) {
             self.num_deletions += 1;
         }
-        self.prev_key.clear();
-        self.prev_key.extend_from_slice(&encoded);
-        self.block_last_key.clear();
-        self.block_last_key.extend_from_slice(&encoded);
+        std::mem::swap(&mut self.prev_key, &mut self.key);
         Ok(())
     }
 
@@ -254,48 +254,54 @@ impl TableWriter {
         self.range_del.add(start, end, seq_num)
     }
 
-    fn check_order(&self, encoded: &[u8], key: InternalKey<'_>) -> Result<()> {
-        if self.prev_key.is_empty() {
-            return Ok(());
-        }
-        let prev = InternalKey::decode(&self.prev_key)?;
-        let ordered = match key.user_key.cmp(prev.user_key) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => key.seq_num < prev.seq_num,
-            std::cmp::Ordering::Less => false,
+    /// Refuses a key that does not sort after the last one added, and says
+    /// of one that does whether it is an older version of that one's user
+    /// key.
+    ///
+    /// One comparison of the two user keys answers both: it is what every
+    /// entry pays, so it is made once.
+    fn check_order(&self, key: InternalKey<'_>) -> Result<bool> {
+        let Some(prev_user) = prev_user_key(&self.prev_key) else {
+            return Ok(false);
         };
-        if !ordered {
-            return Error::invalid_argument(format!(
-                "keys out of order: {:?}#{} after {:?}#{}",
-                String::from_utf8_lossy(key.user_key),
-                key.seq_num,
-                String::from_utf8_lossy(prev.user_key),
-                prev.seq_num
-            ));
+        let trailer = &self.prev_key[prev_user.len()..];
+        let prev_seq_num = u64::from_le_bytes(trailer.try_into().expect("8 bytes")) >> 8;
+        match key.user_key.cmp(prev_user) {
+            std::cmp::Ordering::Greater => return Ok(false),
+            std::cmp::Ordering::Equal if key.seq_num < prev_seq_num => return Ok(true),
+            _ => {}
         }
-        debug_assert_eq!(encoded.len(), key.user_key.len() + TRAILER_LEN);
-        Ok(())
+        Error::invalid_argument(format!(
+            "keys out of order: {:?}#{} after {:?}#{}",
+            String::from_utf8_lossy(key.user_key),
+            key.seq_num,
+            String::from_utf8_lossy(prev_user),
+            prev_seq_num
+        ))
     }
 
     fn flush_data_block(&mut self) -> Result<()> {
         if self.data.is_empty() {
             return Ok(());
         }
-        let block = self.data.finish().to_vec();
+        // Straight from the builder's buffer into the table's: the block is
+        // not copied out first to be handed over.
+        let block = self.data.finish();
+        let handle = store_block(&mut self.buf, self.taken, &mut self.compressor, block, true)?;
         self.data.reset();
-        let handle = self.write_block(&block, true)?;
         self.data_size += handle.length;
         self.num_data_blocks += 1;
 
-        // The separator is this block's last key; the index's own entries are
-        // keyed by it, so the index block needs no value prefix.
+        // The separator is this block's last key, which is the last key
+        // added: a block is closed before the key that would not fit goes
+        // into the next. The index's own entries are keyed by it, so the
+        // index block needs no value prefix.
         let mut encoded_handle = Vec::new();
         put_uvarint(&mut encoded_handle, handle.offset);
         put_uvarint(&mut encoded_handle, handle.length);
-        let sep = std::mem::take(&mut self.block_last_key);
-        let max_shared = sep.len().saturating_sub(TRAILER_LEN);
+        let max_shared = self.prev_key.len().saturating_sub(TRAILER_LEN);
         self.index
-            .add(&sep, &encoded_handle, max_shared, None, false);
+            .add(&self.prev_key, &encoded_handle, max_shared, None, false);
         Ok(())
     }
 
@@ -354,30 +360,15 @@ impl TableWriter {
         self.buf = buf;
     }
 
-    /// Appends a block and its trailer, returning its handle.
-    ///
-    /// `compress` is for the data and index blocks, the ones Pebble's
-    /// `layoutWriter.writeBlock` compresses; the rest go through its
-    /// `writeBlockUncompressed`. The handle and the checksum cover the bytes
-    /// as stored, compressed or not.
+    /// Appends a block and its trailer, returning its handle ([`store_block`]).
     fn write_block(&mut self, block: &[u8], compress: bool) -> Result<BlockHandle> {
-        // The offset in the file, which is what a handle means: the bytes
-        // already taken, then the ones still here.
-        let offset = self.taken + self.buf.len() as u64;
-        let (algorithm, stored) = if compress {
-            self.compressor.compress(block)?
-        } else {
-            (crate::block::Compression::None, block)
-        };
-        let block_type = algorithm.to_byte();
-        let checksum = ChecksumType::Crc32c.compute(stored, block_type);
-        self.buf.extend_from_slice(stored);
-        self.buf.push(block_type);
-        self.buf.extend_from_slice(&checksum.to_le_bytes());
-        Ok(BlockHandle {
-            offset,
-            length: stored.len() as u64,
-        })
+        store_block(
+            &mut self.buf,
+            self.taken,
+            &mut self.compressor,
+            block,
+            compress,
+        )
     }
 
     /// Finishes the table and returns the bytes not already taken.
@@ -421,8 +412,7 @@ impl TableWriter {
             props_builder.add(name, value, max_shared, None, false);
             prev = name.clone();
         }
-        let props_block = props_builder.finish().to_vec();
-        let props_handle = self.write_block(&props_block, false)?;
+        let props_handle = self.write_block(props_builder.finish(), false)?;
 
         // The metaindex is a row block, so its names must be added in order:
         // "rocksdb.properties" sorts before "rocksdb.range_del2".
@@ -441,8 +431,7 @@ impl TableWriter {
             put_uvarint(&mut encoded_handle, handle.length);
             metaindex.add(name, &encoded_handle, 0, None, false);
         }
-        let metaindex_block = metaindex.finish().to_vec();
-        let metaindex_handle = self.write_block(&metaindex_block, false)?;
+        let metaindex_handle = self.write_block(metaindex.finish(), false)?;
 
         self.write_footer(metaindex_handle, index_handle);
         Ok(self.buf)
@@ -515,6 +504,43 @@ impl TableWriter {
     }
 }
 
+/// Appends a block and its trailer to `buf`, the bytes of a table after the
+/// `taken` already handed on, and returns the block's handle.
+///
+/// `compress` is for the data and index blocks, the ones Pebble's
+/// `layoutWriter.writeBlock` compresses; the rest go through its
+/// `writeBlockUncompressed`. The handle and the checksum cover the bytes
+/// as stored, compressed or not.
+///
+/// Given the writer's parts and not the writer, so that a block can be
+/// handed over from the builder that holds it, which is another part of the
+/// writer, without a copy of it made first.
+fn store_block(
+    buf: &mut Vec<u8>,
+    taken: u64,
+    compressor: &mut Compressor,
+    block: &[u8],
+    compress: bool,
+) -> Result<BlockHandle> {
+    // The offset in the file, which is what a handle means: the bytes
+    // already taken, then the ones still here.
+    let offset = taken + buf.len() as u64;
+    let (algorithm, stored) = if compress {
+        compressor.compress(block)?
+    } else {
+        (crate::block::Compression::None, block)
+    };
+    let block_type = algorithm.to_byte();
+    let checksum = ChecksumType::Crc32c.compute(stored, block_type);
+    buf.extend_from_slice(stored);
+    buf.push(block_type);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    Ok(BlockHandle {
+        offset,
+        length: stored.len() as u64,
+    })
+}
+
 fn prev_user_key(prev: &[u8]) -> Option<&[u8]> {
     if prev.len() < TRAILER_LEN {
         None
@@ -565,5 +591,106 @@ mod tests {
                 "#{seq_num}: {err:?}"
             );
         }
+    }
+
+    /// Entries of every shape the writer tells apart, in a table's order and
+    /// the same every time: keys that share most of their bytes, several
+    /// versions of one key newest first, deletions of each kind among them,
+    /// and values that are empty, short, long, repetitive and not.
+    fn entries() -> Vec<(Vec<u8>, u64, Kind, Vec<u8>)> {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut out = Vec::new();
+        for i in 0..6_000u64 {
+            let user = format!("/shard-0000/bucket-{:02}/key-{i:010}", i / 750).into_bytes();
+            let versions = 1 + draw() % 8 / 6;
+            for version in 0..versions {
+                let r = draw();
+                let kind = match (version, r % 40) {
+                    (0, 0) => Kind::Delete,
+                    (0, 1) => Kind::SingleDelete,
+                    (0, 2) => Kind::DeleteSized,
+                    (0, 3) => Kind::SetWithDelete,
+                    _ => Kind::Set,
+                };
+                let len = match kind {
+                    Kind::Delete | Kind::SingleDelete => 0,
+                    Kind::DeleteSized => 2,
+                    _ => (r >> 8) as usize % 300,
+                };
+                // Every other value repeats four bytes, so a codec has both
+                // something to compress and something it cannot.
+                let value = (0..len)
+                    .map(|at| {
+                        if r & 64 == 0 {
+                            (at % 4) as u8
+                        } else {
+                            draw() as u8
+                        }
+                    })
+                    .collect();
+                out.push((user.clone(), 1_000 + i * 4 - version, kind, value));
+            }
+        }
+        out
+    }
+
+    /// The bytes of a table of [`entries`] and three range deletions under
+    /// `opts`, taken `chunk` bytes at a time where that is given, as a flush
+    /// and a compaction take them.
+    fn table(opts: WriterOptions, chunk: Option<usize>) -> Vec<u8> {
+        let mut w = TableWriter::new(opts).expect("writer");
+        let mut bytes = Vec::new();
+        for (user_key, seq_num, kind, value) in &entries() {
+            let key = InternalKey {
+                user_key,
+                seq_num: *seq_num,
+                kind: *kind,
+                obsolete: false,
+            };
+            w.add(key, value).expect("add");
+            if chunk.is_some_and(|chunk| w.ready_len() >= chunk) {
+                let taken = w.take_ready();
+                bytes.extend_from_slice(&taken);
+                w.reuse(taken);
+            }
+        }
+        let user = |i: u64| format!("/shard-0000/bucket-{:02}/key-{i:010}", i / 750);
+        for (start, end, seq_num) in [(100, 200, 7), (200, 450, 9), (5_000, 5_001, 3)] {
+            w.add_range_deletion(user(start).as_bytes(), user(end).as_bytes(), seq_num)
+                .expect("a range deletion");
+        }
+        bytes.extend_from_slice(&w.finish().expect("finish"));
+        bytes
+    }
+
+    /// A table's length and the checksum of all of it.
+    fn print(table: &[u8]) -> (usize, u32) {
+        (table.len(), ChecksumType::Crc32c.compute(table, 0))
+    }
+
+    /// The writer's work is arranging bytes, and a change to how it does
+    /// that is meant to leave them alone: whatever it holds of a key, and
+    /// however it hands a block on, the table is the one it wrote before.
+    /// These are the tables the writer wrote when this was written. A change
+    /// that means to alter them changes these too.
+    ///
+    /// Uncompressed only: what a codec makes of a block is the codec's, and
+    /// a new version of one may choose other bytes for the same block.
+    #[test]
+    fn a_table_of_the_same_entries_is_the_same_bytes() {
+        let whole = table(WriterOptions::default(), None);
+        assert_eq!(print(&whole), (1_186_702, 2_043_677_887));
+        let small = WriterOptions::default().block_size(512);
+        assert_eq!(print(&table(small, None)), (1_544_466, 1_593_327_113));
+        let bare = WriterOptions::default().filter_bits_per_key(None);
+        assert_eq!(print(&table(bare, None)), (1_178_991, 1_996_533_360));
+        // Taken a chunk at a time, it is the same file.
+        assert!(table(WriterOptions::default(), Some(64 << 10)) == whole);
     }
 }

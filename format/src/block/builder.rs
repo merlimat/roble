@@ -109,11 +109,7 @@ impl BlockBuilder {
             0
         } else {
             let cap = max_shared.min(self.prev_key.len()).min(key.len());
-            let mut shared = 0;
-            while shared < cap && key[shared] == self.prev_key[shared] {
-                shared += 1;
-            }
-            shared
+            shared_len(&key[..cap], &self.prev_key[..cap])
         };
 
         let value_len = value.len() + usize::from(value_prefix.is_some());
@@ -177,6 +173,36 @@ pub fn max_shared_len(
     }
 }
 
+/// How many leading bytes `a` and `b`, of one length, have in common.
+///
+/// Eight at a time, and the last eight together even where some of them
+/// were compared already: those are alike, so the first that differs among
+/// them is still the first. The keys of one block share most of their bytes,
+/// as keys under one prefix do, and compared a byte at a time this was the
+/// largest single cost of adding an entry to a block.
+fn shared_len(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len();
+    let b = &b[..len];
+    // Where the words at `at` first differ, if they do.
+    let differ = |at: usize| {
+        let word = |key: &[u8]| u64::from_le_bytes(key[at..at + 8].try_into().expect("8 bytes"));
+        // The lowest byte that differs is the first in the key.
+        let differ = word(a) ^ word(b);
+        (differ != 0).then(|| at + differ.trailing_zeros() as usize / 8)
+    };
+    if len < 8 {
+        return a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    }
+    let mut at = 0;
+    while at + 8 < len {
+        if let Some(first) = differ(at) {
+            return first;
+        }
+        at += 8;
+    }
+    differ(len - 8).unwrap_or(len)
+}
+
 fn put_uvarint32(buf: &mut Vec<u8>, mut x: u32) {
     while x >= 0x80 {
         buf.push((x as u8) | 0x80);
@@ -189,6 +215,30 @@ fn put_uvarint32(buf: &mut Vec<u8>, mut x: u32) {
 mod tests {
     use super::*;
     use crate::block::Block;
+
+    #[test]
+    fn keys_share_the_bytes_before_the_first_that_differs() {
+        // Every length up to three words and a tail, and every place in it
+        // the first difference can be, with the bytes after it alike so that
+        // nothing but the first is counted.
+        for len in 0..30 {
+            let a: Vec<u8> = (0..len as u8).collect();
+            assert_eq!(shared_len(&a, &a), len, "the same {len} bytes");
+            for first in 0..len {
+                let mut b = a.clone();
+                b[first] ^= 0x80;
+                assert_eq!(
+                    shared_len(&a, &b),
+                    first,
+                    "{len} bytes, differing at {first}"
+                );
+                if first + 1 < len {
+                    b[len - 1] ^= 1;
+                    assert_eq!(shared_len(&a, &b), first, "and again at the end");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_built_block_reads_back_entry_for_entry() {
