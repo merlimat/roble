@@ -489,8 +489,47 @@ compaction ◄── picker (scores) ──► merge inputs ──► new sstabl
   caches each of those four places is a trip to memory: at the 240,000 entries
   YCSB B leaves in a 64 MiB memtable, it was a third of every operation. A seek
   is now 1.55x faster at 60,000 entries and 1.23x at 240,000, and YCSB B and D
-  in cache 1.19x and 1.26x (`bench/`, one core and 512 MiB). A store that has
-  reached `Options::memtable_size` — 4 MiB, Pebble's `MemTableSize` — writes a
+  in cache 1.19x and 1.26x (`bench/`, one core and 512 MiB).
+
+  **Two kinds of key skip that search, and the list is the same for it**: the
+  nodes and links a search would have built, which a test compares byte for
+  byte.
+
+  - **A key past every other is linked after the last node of each level**,
+    which the memtable keeps. Writes in key order are all such keys, and so
+    is Oxia's notification of each write, which sorts past the records. A
+    load in key order spends 0.72 of the CPU a record it did at a 4 MiB
+    memtable and 0.68 at 64 MiB. Among writes that land anywhere it is within
+    the noise: the way to the end of the list is the part of it already in
+    the CPU's caches.
+  - **A read of one key finds its newest version by the key's hash**, in a
+    table the memtable keeps of them: a slot, then the versions from there
+    on. Where a store takes writes this was the larger part of a point read.
+    In YCSB D in cache the memtable's share of the CPU went from 18% to 4% at
+    a 4 MiB memtable and from 37% to 5% at 64 MiB.
+  - **Only a store that reads single keys keeps the table.** It costs every
+    write a hash and a slot, which a load paid 2 to 4% of its CPU for at a
+    4 MiB memtable and 6 to 8% at 64 MiB or with its keys in order, for
+    nothing. So a memtable starts one
+    only when the memtable before it kept one, or was searched by a read of
+    one key; a store that is only written to or scanned never pays, and a
+    batch's index never does. The first memtable such a read meets is
+    searched as before.
+
+  In CPU an operation, against the store without either: Oxia's mix (N in
+  `bench/README.md`) 0.89, YCSB D 0.87 at a 4 MiB memtable and 0.85 at 64
+  MiB, YCSB A 0.91 at 64 MiB and unchanged at 4 MiB, a load of keys in no
+  order 0.98 to 0.99, and `get`, `floor` and `scan-short` over a settled
+  store, whose memtable is empty, within 1.5% (`bench/`, one core and 512
+  MiB, five rounds beside two copies of the store before). What it does not
+  touch is the write of a key that is new and not the last, which still
+  searches. A third shortcut was measured and left out: a newer version of a
+  key the memtable holds, linked right before the one it replaces. It took
+  YCSB A to 0.82 at a 64 MiB memtable, where two writes in three are such
+  keys, and did nothing at 4 MiB.
+
+  A store that has reached `Options::memtable_size` — 4 MiB, Pebble's
+  `MemTableSize` — writes a
   memtable out on the next write, before that write's batch is applied, and the
   arena is released when its table is written. That is **the only thing that
   bounds a store's memory**: nothing else writes a memtable out unless a caller
@@ -838,7 +877,9 @@ number bounds everything in it, so nothing there can beat that version or
 delete it. A memtable holds only writes no table has taken yet, so a key a
 memtable holds is answered without touching a table — what Pebble and RocksDB
 get by stopping at the first source that has the key, here from the sequence
-numbers rather than from the order the sources are searched in. It is the
+numbers rather than from the order the sources are searched in. A memtable
+that files its newest versions is asked by the key's hash and not searched
+(§5). It is the
 whole difference for a key that is read because it was just written: YCSB A
 in cache ran 1.75x faster for it, and B 1.33x (`bench/`, one core and 512 MiB).
 **Nor is a table searched that a covering range tombstone makes too old.** The
@@ -1947,6 +1988,19 @@ the arena now reserves the budget plus an eighth, for the batch that crosses
 it (§5), at the rate the records of its first megabyte paid for bookkeeping.
 The load's peak fell to 141–149 MiB, and YCSB C's in cache to 229 MiB, or 233
 with the pad (`bench/`).
+
+**The table of newest versions is sized with the arena.** Beside each
+memtable, a store that reads single keys keeps eight bytes for each three
+quarters of a record the arena will hold (§5): 0.3 MiB beside a 4 MiB
+memtable of 36-byte keys and 128-byte values and 4.5 MiB beside a 64 MiB
+one, 7% of the budget, and more where records are smaller, over a third of
+it at 16-byte keys and 8-byte values. It goes to its whole size in the write
+that takes the arena to its own, and for the arena's reason: a table that
+doubled its way there would allocate while the store is warm, and a write
+into a warm store allocates nothing. Unlike the arena's, its pages are
+written as soon as it is made, and a refusal would end the process. So a
+table past 64 MiB, which a budget near a gigabyte asks for, is left to
+double.
 
 **A budget of 4 GiB or more gives the arena no size to go to.** Its offsets run
 out before a memtable holds that much (§6), and the largest such budget,

@@ -2271,11 +2271,15 @@ impl<F: Fs> Db<F> {
             Some(log_num) => Some(self.open_log(log_num).await?),
             None => None,
         };
+        // It files its keys for reads of one key if the one it replaces did,
+        // or was searched by such a read (`Memtable::filing`).
+        let filing = self.store.memtable.borrow().borrow().files_next();
         let fresh = std::rc::Rc::new(std::cell::RefCell::new(
             crate::memtable::Memtable::with_budget(
                 self.last_seq_num().wrapping_add(1),
                 self.store.memtable_size as usize,
-            ),
+            )
+            .filing(filing),
         ));
         let old = std::mem::replace(&mut *self.store.memtable.borrow_mut(), fresh);
         *self.store.frozen.borrow_mut() = Some(old);
@@ -2730,6 +2734,41 @@ mod tests {
                 key.escape_ascii()
             );
         }
+    }
+
+    #[compio::test]
+    async fn a_store_that_reads_single_keys_files_them_from_its_next_memtable_on() {
+        let env = SimEnv::new();
+        let db = create(&env).await;
+        db.write_raw(&mut put(b"a"), false).await.expect("write");
+        db.flush().await.expect("flush");
+        assert!(
+            !db.memtable().borrow().files_next(),
+            "a store that has only been written to"
+        );
+
+        // A read of one key that finds the memtable holding something.
+        db.write_raw(&mut put(b"b"), false).await.expect("write");
+        assert!(
+            db.get(b"b", Comparison::Equal)
+                .await
+                .expect("get")
+                .is_some()
+        );
+        assert!(db.memtable().borrow().files_next());
+
+        // From the next memtable on, and for good: each one is told by the
+        // one before it.
+        for key in [&b"c"[..], b"d"] {
+            db.flush().await.expect("flush");
+            db.write_raw(&mut put(key), false).await.expect("write");
+            assert!(db.memtable().borrow().files_next());
+            assert!(db.get(key, Comparison::Equal).await.expect("get").is_some());
+        }
+        for key in [&b"a"[..], b"b", b"c", b"d"] {
+            assert!(db.get(key, Comparison::Equal).await.expect("get").is_some());
+        }
+        assert_eq!(db.get(b"e", Comparison::Equal).await.expect("get"), None);
     }
 
     #[compio::test]

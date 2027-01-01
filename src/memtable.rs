@@ -53,6 +53,22 @@
 //! direction Oxia's `KeyRangeScanReverse` steps in. Pebble's `arenaskl` keeps
 //! a back link at every level, for its lock-free insert, and steps back by
 //! level zero's; with one writer, level zero's is the only one roble needs.
+//!
+//! **Two kinds of key are found without a search of the list.** A search is a
+//! hop to memory for every node it compares, which is most of what a write or
+//! a read of one key costs in a memtable.
+//!
+//! - A key past every other is linked after the last node of each level,
+//!   which the memtable keeps ([`Memtable::insert`]). Writes in key order are
+//!   all such keys, and so is the newest entry of a log kept beside other
+//!   keys.
+//! - A read of one key finds the newest version of it in a table of them,
+//!   by the key's hash ([`MemtableCursor::seek_newest`]). Keeping the table
+//!   costs every write a hash and a slot, so a memtable keeps one only in a
+//!   store that reads single keys ([`Memtable::filing`]).
+//!
+//! Neither changes the list: the same inserts build the same nodes and links
+//! with them or without.
 
 use std::cmp::Ordering;
 
@@ -125,6 +141,53 @@ fn order(a: &[u8], b: &[u8]) -> Ordering {
     a_user.cmp(b_user).then_with(|| b_trailer.cmp(&a_trailer))
 }
 
+/// The trailer of an encoded internal key: its sequence number and kind. Of
+/// two versions of a user key, the newer has the larger.
+fn trailer_of(key: &[u8]) -> u64 {
+    let trailer = &key[key.len() - TRAILER_LEN..];
+    u64::from_le_bytes(trailer.try_into().expect("8 bytes"))
+}
+
+/// The hash a user key is filed under in a memtable's table of newest
+/// versions ([`Memtable::slot_of`]).
+///
+/// Eight bytes at a time, each multiplied in, and the high half of the last
+/// product: the half every byte of the key has reached. Fixed, with no seed,
+/// so a run replays (§9), and written out because a point read computes one
+/// before it looks at a memtable, so its cost is every lookup's.
+pub(crate) fn hash_of(user: &[u8]) -> u32 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = (user.len() as u64).wrapping_mul(K);
+    let (words, rest) = user.as_chunks::<8>();
+    for word in words {
+        h = (h.rotate_left(27) ^ u64::from_le_bytes(*word)).wrapping_mul(K);
+    }
+    if !rest.is_empty() {
+        let mut word = [0; 8];
+        word[..rest.len()].copy_from_slice(rest);
+        h = (h.rotate_left(27) ^ u64::from_le_bytes(word)).wrapping_mul(K);
+    }
+    (h >> 32) as u32
+}
+
+/// The slot a key with `hash` is looked for first, in a table of `len`.
+///
+/// The hash scaled to the table's length, so a table need not hold a power
+/// of two of slots and is no larger than its keys ask for.
+fn first_slot(hash: u32, len: usize) -> usize {
+    ((u64::from(hash) * len as u64) >> 32) as usize
+}
+
+/// How many slots hold `keys` user keys under three quarters full.
+fn slots_for(keys: usize) -> usize {
+    keys + keys / 3 + 1
+}
+
+/// The largest table of newest versions a memtable takes in one step, when
+/// its arena goes to its budget ([`Memtable::make_room`]): 64 MiB of slots,
+/// which is six million keys, and a memtable of about a gigabyte.
+const SLOTS_AT_ONCE: usize = 8 << 20;
+
 /// A memtable.
 pub struct Memtable {
     /// Range deletions, kept apart from the point keys and sorted by start.
@@ -146,9 +209,27 @@ pub struct Memtable {
     given: usize,
     /// The head's forward links, one per level.
     head: [u32; MAX_HEIGHT],
+    /// The last node at each level, `NIL` where a level has none: where a
+    /// key past every other one is linked, with no search ([`Memtable::insert`]).
+    tail: [u32; MAX_HEIGHT],
     /// The tallest node so far.
     height: usize,
     rng: u64,
+    /// Whether the newest version of each user key is filed in `slots`: in
+    /// the memtables of a store that reads single keys, from the one after
+    /// the first such read searched ([`Memtable::filing`]).
+    filed: bool,
+    /// Whether a read of a single key has searched the list because nothing
+    /// was filed, which is what tells a store its next memtable should file
+    /// ([`Memtable::files_next`]).
+    searched: std::cell::Cell<bool>,
+    /// The newest version of each user key, in an open-addressed table: the
+    /// key's hash in a slot's high half and its node's offset plus one in the
+    /// low, zero for an empty slot ([`Memtable::slot_of`]). A read of one key
+    /// finds it here and not by a search of the list.
+    slots: Vec<u64>,
+    /// How many slots are taken.
+    slots_used: usize,
     /// What the store will let this memtable hold before it is written out,
     /// in keys and values, or zero for one that has no budget — a batch's
     /// index, or a store's whose budget is more than an arena holds
@@ -228,7 +309,12 @@ impl Memtable {
             count: 0,
             given: 0,
             head: [NIL; MAX_HEIGHT],
+            tail: [NIL; MAX_HEIGHT],
             height: 1,
+            filed: false,
+            searched: std::cell::Cell::new(false),
+            slots: Vec::new(),
+            slots_used: 0,
             budget: 0,
             reserved: 0,
             key: Vec::new(),
@@ -265,6 +351,26 @@ impl Memtable {
         }
     }
 
+    /// Whether this memtable files the newest version of each user key by
+    /// the key's hash, for a read of one key to find with no search of the
+    /// list ([`MemtableCursor::seek_newest`]).
+    ///
+    /// Filing costs every write a hash and a slot, and pays at a read of a
+    /// single key. So a store turns it on for the memtable that follows one
+    /// such a read had to search ([`Memtable::files_next`]), and from then
+    /// on for good. A store that only takes writes, or is only scanned,
+    /// never pays for it, and neither does a batch's index.
+    pub(crate) fn filing(mut self, on: bool) -> Self {
+        self.filed = on;
+        self
+    }
+
+    /// Whether the memtable that takes this one's place should file its
+    /// keys: this one does, or a read of a single key has searched it.
+    pub(crate) fn files_next(&self) -> bool {
+        self.filed || self.searched.get()
+    }
+
     /// Room in the arena for `more` bytes, before they are appended.
     ///
     /// Below [`GROW_TO_BUDGET_PAST`], and for a memtable with no budget,
@@ -286,6 +392,23 @@ impl Memtable {
         let whole = self.whole();
         if needed <= whole {
             let _ = self.arena.try_reserve_exact(whole - self.arena.len());
+            // The table of newest versions goes to its whole size with the
+            // arena, and for the same reason: grown by doubling it would
+            // move, and allocate, while the store is warm. A slot for every
+            // record the arena will hold at the size the records so far have
+            // had, since each may be a user key of its own.
+            //
+            // Unlike the arena's, the table's pages are written as soon as
+            // it is made, and an allocator that refuses it ends the process.
+            // So a table past `SLOTS_AT_ONCE` is left to double, as the
+            // budget of gigabytes that asks for one is rare.
+            if self.filed {
+                let records = whole / (self.arena.len() / self.count.max(1)).max(1);
+                let slots = slots_for(records);
+                if slots > self.slots.len() && slots <= SLOTS_AT_ONCE {
+                    self.refile(slots);
+                }
+            }
         }
     }
 
@@ -461,12 +584,91 @@ impl Memtable {
         prev
     }
 
+    /// The user key of node `i`: its key without the trailer.
+    fn user_key(&self, i: u32) -> &[u8] {
+        let key = self.key(i);
+        &key[..key.len() - TRAILER_LEN]
+    }
+
+    /// The slot `user` is filed in and the node there, the newest version of
+    /// it, or the empty slot it would take and `NIL`. `hash` is the key's
+    /// ([`hash_of`]), and the table must hold a slot.
+    ///
+    /// A key's first slot comes from its hash and it takes the first empty
+    /// one from there on, so a search ends at the key or at an empty slot.
+    /// One is always empty: the table grows before it is three quarters full
+    /// ([`Memtable::file`]). The hash kept in a slot settles nearly every
+    /// slot that holds another key without a look at the arena.
+    fn slot_of(&self, hash: u32, user: &[u8]) -> (usize, u32) {
+        let mut at = first_slot(hash, self.slots.len());
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                return (at, NIL);
+            }
+            if (slot >> 32) as u32 == hash {
+                let node = slot as u32 - 1;
+                if self.user_key(node) == user {
+                    return (at, node);
+                }
+            }
+            at += 1;
+            if at == self.slots.len() {
+                at = 0;
+            }
+        }
+    }
+
+    /// Files `node` as the newest version of `user`, unless the version
+    /// already filed is newer.
+    ///
+    /// A store numbers its writes in order, so the node being added is the
+    /// newest and takes the slot. `insert` takes sequence numbers in any
+    /// order all the same, and an older version added later leaves the slot
+    /// to the newer one.
+    fn file(&mut self, hash: u32, user: &[u8], node: u32) {
+        // Under three quarters full, counting this one.
+        if (self.slots_used + 1) * 4 > self.slots.len() * 3 {
+            self.refile((self.slots.len() * 2).max(16));
+        }
+        let (at, filed) = self.slot_of(hash, user);
+        if filed == NIL {
+            self.slots_used += 1;
+        } else if trailer_of(self.key(filed)) > trailer_of(self.key(node)) {
+            return;
+        }
+        self.slots[at] = u64::from(hash) << 32 | u64::from(node + 1);
+    }
+
+    /// Moves every filed key to a table of `len` slots.
+    ///
+    /// By the hashes the slots hold, so no key is read back from the arena.
+    fn refile(&mut self, len: usize) {
+        let old = std::mem::replace(&mut self.slots, vec![0; len]);
+        for slot in old.into_iter().filter(|&slot| slot != 0) {
+            let mut at = first_slot((slot >> 32) as u32, len);
+            while self.slots[at] != 0 {
+                at += 1;
+                if at == len {
+                    at = 0;
+                }
+            }
+            self.slots[at] = slot;
+        }
+    }
+
     /// Adds an entry, replacing the value if the key is already there.
     ///
     /// Replacing rather than keeping both is a choice: Pebble gives every
     /// write its own sequence number, so two entries never share an internal
     /// key, and a structure that allowed duplicates would have a state its
     /// users cannot reach and its tests cannot describe.
+    ///
+    /// **A key past every other is placed without a search of the list.** It
+    /// goes after the last node of each level, which the memtable keeps, and
+    /// the list comes out as a search would have built it: same nodes, same
+    /// heights, same links. Keys written in order land there, as the
+    /// entries of a log do.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if key.len() < TRAILER_LEN {
             return Err(Error::from(roble_format::Error::Truncated {
@@ -476,7 +678,14 @@ impl Memtable {
             }));
         }
 
-        let prev = self.predecessors(key);
+        let last = self.tail[0];
+        let prev = if last == NIL || order(self.key(last), key) == Ordering::Less {
+            // Above the tallest node a level has no last node, and `tail`
+            // says `NIL` there: the head, as `predecessors` says.
+            self.tail
+        } else {
+            self.predecessors(key)
+        };
         // Already there? Replace its value, appending the new bytes.
         let next = self.link(prev[0], 0);
         if next != NIL && order(self.key(next), key) == Ordering::Equal {
@@ -530,6 +739,9 @@ impl Memtable {
             let after = self.link(before, level);
             self.set_link(me, level, after);
             self.set_link(before, level, me);
+            if after == NIL {
+                self.tail[level] = me;
+            }
         }
         // Its own back link went in with the record. The node after it at
         // level zero, if there is one, now comes after it instead.
@@ -539,6 +751,10 @@ impl Memtable {
         }
         if height > self.height {
             self.height = height;
+        }
+        if self.filed {
+            let user = &key[..key.len() - TRAILER_LEN];
+            self.file(hash_of(user), user, me);
         }
         Ok(())
     }
@@ -734,6 +950,38 @@ impl MemtableCursor {
     pub fn seek_ge(&mut self, table: &Memtable, target: &[u8]) -> Result<()> {
         check(target)?;
         self.place(table.first_at_or_after(target));
+        Ok(())
+    }
+
+    /// Positions on the newest version of the user key `target` is the search
+    /// key of, for a read of that key alone.
+    ///
+    /// Where the memtable files its newest versions ([`Memtable::filing`]) it
+    /// is found by its hash, with no search of the list, and a key the
+    /// memtable does not hold leaves the cursor on no entry. Otherwise this
+    /// is [`MemtableCursor::seek_ge`], which leaves it on the next key. A
+    /// caller has to tell the two apart by the key it finds either way.
+    ///
+    /// `hash` is the user key's ([`hash_of`]), worked out the first time a
+    /// memtable needs it and kept by the caller for the next one it asks.
+    pub(crate) fn seek_newest(
+        &mut self,
+        table: &Memtable,
+        target: &[u8],
+        hash: &mut Option<u32>,
+    ) -> Result<()> {
+        if table.slots.is_empty() {
+            // Nothing filed: the list is searched, and a memtable that held
+            // something to search for says so to the store.
+            if !table.is_empty() {
+                table.searched.set(true);
+            }
+            return self.seek_ge(table, target);
+        }
+        check(target)?;
+        let user = &target[..target.len() - TRAILER_LEN];
+        let hash = *hash.get_or_insert_with(|| hash_of(user));
+        self.place(table.slot_of(hash, user).1);
         Ok(())
     }
 
@@ -1061,5 +1309,294 @@ mod tests {
                 t.reserved
             );
         }
+    }
+
+    impl Memtable {
+        /// `insert` with every key placed by a search of the list, as all of
+        /// them were before some were placed without one. What those are
+        /// held to: it keeps neither the last nodes nor the newest versions.
+        fn insert_searched(&mut self, key: &[u8], value: &[u8]) {
+            let prev = self.predecessors(key);
+            let next = self.link(prev[0], 0);
+            if next != NIL && order(self.key(next), key) == Ordering::Equal {
+                let value_at = self.arena.len() as u32;
+                self.arena.extend_from_slice(value);
+                self.given += value.len();
+                self.set_u32_at(next as usize + VALUE_AT, value_at);
+                self.set_u32_at(next as usize + VALUE_LEN, value.len() as u32);
+                return;
+            }
+            let height = self.random_height();
+            let me = self.arena.len() as u32;
+            let value_at = me as usize + LINKS + 4 * height + key.len();
+            self.arena
+                .extend_from_slice(&(key.len() as u32).to_le_bytes());
+            self.arena
+                .extend_from_slice(&(value_at as u32).to_le_bytes());
+            self.arena
+                .extend_from_slice(&(value.len() as u32).to_le_bytes());
+            self.arena.extend_from_slice(&prev[0].to_le_bytes());
+            self.arena.push(height as u8);
+            for _ in 0..height {
+                self.arena.extend_from_slice(&NIL.to_le_bytes());
+            }
+            self.arena.extend_from_slice(key);
+            self.arena.extend_from_slice(value);
+            self.count += 1;
+            self.given += key.len() + value.len();
+            for (level, before) in prev.iter().enumerate().take(height) {
+                let after = self.link(*before, level);
+                self.set_link(me, level, after);
+                self.set_link(*before, level, me);
+            }
+            let after = self.link(me, 0);
+            if after != NIL {
+                self.set_u32_at(after as usize + BACK, me);
+            }
+            self.height = self.height.max(height);
+        }
+
+        /// The last node of `level`, found by walking it.
+        fn last_of(&self, level: usize) -> u32 {
+            let mut at = NIL;
+            loop {
+                let next = self.link(at, level);
+                if next == NIL {
+                    return at;
+                }
+                at = next;
+            }
+        }
+    }
+
+    /// Writes of every kind `insert` and the table of newest versions tell
+    /// apart, as encoded keys and values: a log whose every key is past all
+    /// others, hot keys overwritten at rising sequence numbers, keys
+    /// anywhere, an older version of a hot key after newer ones, and a key
+    /// written before, again.
+    fn writes(seed: u64, n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut rng = seed | 1;
+        let mut draw = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
+        // Above every sequence number an older version is given.
+        let mut seq = 1 << 20;
+        let mut log = 0u64;
+        for _ in 0..n {
+            let r = draw();
+            let hot = format!("hot/{:03}", (r >> 8) % 200);
+            seq += 1;
+            let (user, seq) = match r % 10 {
+                0..=2 => {
+                    log += 1;
+                    (format!("zlog/{log:012}"), seq)
+                }
+                3..=5 => (hot, seq),
+                6..=7 => (format!("key/{:08}", (r >> 8) % 1_000_000), seq),
+                8 => (hot, (r >> 20) % (1 << 20)),
+                _ => {
+                    if let Some((again, _)) = out.get((r >> 8) as usize % out.len().max(1)) {
+                        let again = again.clone();
+                        out.push((again, vec![r as u8; 9]));
+                    }
+                    continue;
+                }
+            };
+            let kind = if r % 17 == 0 { Kind::Delete } else { Kind::Set };
+            let value = vec![(r >> 40) as u8; ((r >> 48) % 300) as usize];
+            out.push((key::encode(user.as_bytes(), seq, kind), value));
+        }
+        out
+    }
+
+    #[test]
+    fn a_key_placed_without_a_search_builds_the_list_a_search_builds() {
+        // Same nodes, same heights and same links, down to the byte: the
+        // arena holds every record with its links, and the head the rest.
+        // And what is kept beside the list is right: the last node of each
+        // level, and the newest version of each user key.
+        for seed in [1, 2, 3] {
+            let mut fast = Memtable::with_budget(seed, 4 << 20).filing(true);
+            let mut slow = Memtable::new(seed);
+            // The newest version of each user key, as a trailer.
+            let mut newest = std::collections::BTreeMap::<Vec<u8>, u64>::new();
+            let writes = writes(seed, 30_000);
+            for (i, (key, value)) in writes.iter().enumerate() {
+                fast.insert(key, value).expect("insert");
+                slow.insert_searched(key, value);
+                let user = key[..key.len() - TRAILER_LEN].to_vec();
+                let trailer = newest.entry(user).or_default();
+                *trailer = (*trailer).max(trailer_of(key));
+                if (i + 1) % 5_000 != 0 {
+                    continue;
+                }
+
+                assert!(fast.arena == slow.arena, "seed {seed}: the arenas differ");
+                assert_eq!(fast.head, slow.head, "seed {seed}");
+                assert_eq!(fast.height, slow.height, "seed {seed}");
+                assert_eq!(fast.rng, slow.rng, "seed {seed}: heights drawn");
+                assert_eq!((fast.count, fast.given), (slow.count, slow.given));
+                for (level, last) in fast.tail.iter().enumerate() {
+                    assert_eq!(
+                        *last,
+                        slow.last_of(level),
+                        "seed {seed}: the last node of level {level}"
+                    );
+                }
+
+                assert_eq!(fast.slots_used, newest.len(), "seed {seed}");
+                for (user, trailer) in &newest {
+                    let mut found = fast.cursor();
+                    found
+                        .seek_newest(&fast, &key::search_key(user), &mut None)
+                        .expect("seek");
+                    let mut searched = slow.cursor();
+                    searched
+                        .seek_ge(&slow, &key::search_key(user))
+                        .expect("seek");
+                    assert_eq!(found.key(&fast), searched.key(&slow));
+                    assert_eq!(found.value(&fast), searched.value(&slow));
+                    assert_eq!(trailer_of(found.key(&fast)), *trailer);
+                    assert_eq!(fast.user_key(found.at), user.as_slice());
+                }
+                for absent in 0..1_000u32 {
+                    let mut found = fast.cursor();
+                    let target = key::search_key(format!("key/absent{absent}").as_bytes());
+                    found.seek_newest(&fast, &target, &mut None).expect("seek");
+                    assert!(!found.is_valid(), "a key it does not hold");
+                }
+            }
+            // The stream did reach every way a key is placed.
+            assert!(newest.len() > 5_000 && fast.count > newest.len() + 5_000);
+            assert!(fast.arena.len() > 2 * GROW_TO_BUDGET_PAST);
+        }
+    }
+
+    #[test]
+    fn a_memtable_files_nothing_until_told_to_and_says_when_a_read_searched_it() {
+        // A store's memtable starts as a batch's index stays: nothing filed,
+        // so a write pays nothing for reads that may never come.
+        let mut t = Memtable::with_budget(1, 4 << 20);
+        let target = key::search_key(b"key");
+        let mut c = t.cursor();
+        c.seek_newest(&t, &target, &mut None).expect("seek");
+        assert!(!t.files_next(), "a read of a memtable holding nothing");
+
+        t.insert(&key::encode(b"key", 1, Kind::Set), b"v")
+            .expect("insert");
+        assert!(t.slots.is_empty() && !t.files_next());
+        c.seek_newest(&t, &target, &mut None).expect("seek");
+        assert_eq!(c.key(&t), key::encode(b"key", 1, Kind::Set));
+        assert!(t.files_next(), "a read that had to search the list");
+
+        // The one a store makes next, which files from its first key on.
+        let mut next = Memtable::with_budget(2, 4 << 20).filing(t.files_next());
+        next.insert(&key::encode(b"key", 2, Kind::Set), b"w")
+            .expect("insert");
+        assert_eq!(next.slots_used, 1);
+        assert!(next.files_next(), "and so does the one after it");
+    }
+
+    #[test]
+    fn a_batchs_index_files_no_key_and_seeks_as_it_did() {
+        let mut t = Memtable::new(1);
+        for i in 0..100u64 {
+            let k = key::encode(format!("key{i:03}").as_bytes(), i, Kind::Set);
+            t.insert(&k, b"v").expect("insert");
+        }
+        assert!(t.slots.is_empty());
+        let mut hash = None;
+        let mut c = t.cursor();
+        c.seek_newest(&t, &key::search_key(b"key050"), &mut hash)
+            .expect("seek");
+        assert_eq!(c.key(&t), key::encode(b"key050", 50, Kind::Set));
+        // A key it does not hold: the next one, as `seek_ge` leaves it.
+        c.seek_newest(&t, &key::search_key(b"key0500"), &mut hash)
+            .expect("seek");
+        assert_eq!(c.key(&t), key::encode(b"key051", 51, Kind::Set));
+        assert_eq!(hash, None, "no hash was worked out for it");
+    }
+
+    #[test]
+    fn the_table_of_newest_versions_goes_to_its_whole_size_with_the_arena() {
+        // In the write that takes the arena to its budget, and never again:
+        // a table that doubled its way there would allocate while the store
+        // is warm, and a write into a warm store allocates nothing
+        // (`tests/allocations.rs`).
+        let budget = 4 << 20;
+        let past = budget + budget / (2 * FLUSH_RESERVE as usize);
+        for (key_len, value_len) in [(36, 128), (16, 8)] {
+            let mut t = Memtable::with_budget(1, budget).filing(true);
+            let value = vec![7u8; value_len];
+            // Whether the table moved in the write the arena moved in, and
+            // how many times after that one.
+            let mut with_the_arena = None;
+            let mut later = 0;
+            let mut i = 0u64;
+            while t.bytes() < past {
+                let user = format!("{i:0key_len$}");
+                let (capacity, slots) = (t.arena.capacity(), t.slots.len());
+                t.insert(&key::encode(user.as_bytes(), i, Kind::Set), &value)
+                    .expect("insert");
+                let moved = t.slots.len() != slots;
+                if t.arena.capacity() != capacity && capacity >= GROW_TO_BUDGET_PAST {
+                    with_the_arena = Some(moved);
+                } else {
+                    later += usize::from(moved && with_the_arena.is_some());
+                }
+                i += 1;
+            }
+            let (keys, slots) = (t.slots_used, t.slots.len());
+            assert_eq!(with_the_arena, Some(true), "{key_len}+{value_len}");
+            assert_eq!(later, 0, "{key_len}+{value_len}: moved again");
+            assert!(keys * 4 <= slots * 3, "{keys} keys in {slots} slots");
+            // And not handed far more than its keys ask for.
+            assert!(slots < 2 * keys, "{slots} slots for {keys} keys");
+        }
+    }
+
+    #[test]
+    fn a_table_of_newest_versions_too_large_to_take_at_once_doubles() {
+        // A budget of gigabytes of small records. The arena reserves all it
+        // holds, in pages nothing has written; a table for that many records
+        // would be written as it was made, so it is left to grow with them.
+        let mut t = Memtable::with_budget(1, 3 << 30).filing(true);
+        let mut i = 0u64;
+        while t.arena.len() < 2 * GROW_TO_BUDGET_PAST {
+            let k = key::encode(format!("{i:016}").as_bytes(), i, Kind::Set);
+            t.insert(&k, &[7; 8]).expect("insert");
+            i += 1;
+        }
+        assert_eq!(t.arena.capacity(), ARENA_LIMIT);
+        let (keys, slots) = (t.slots_used, t.slots.len());
+        assert!(slots < 4 * keys, "{slots} slots for {keys} keys");
+    }
+
+    #[test]
+    fn keys_that_differ_by_little_hash_apart() {
+        // The keys of one shard share all but their last bytes, and a table
+        // looks a key up from its hash's high bits: a hash that left those
+        // alike would put a run of keys in one stretch of slots.
+        let mut hashes = std::collections::BTreeSet::new();
+        let mut filled = vec![0u32; 1024];
+        let n = 100_000u32;
+        for i in 0..n {
+            let user = format!("/shard-0000/bucket-{:02}/key-{i:010}", i % 64);
+            let hash = hash_of(user.as_bytes());
+            hashes.insert(hash);
+            let slot = first_slot(hash, filled.len());
+            filled[slot] += 1;
+        }
+        assert!(hashes.len() as u32 > n - 10, "{} hashes", hashes.len());
+        let (least, most) = (
+            *filled.iter().min().expect("slots"),
+            *filled.iter().max().expect("slots"),
+        );
+        // About 98 to a slot; these bounds are five deviations either side.
+        assert!(least > 48 && most < 148, "{least} to {most} keys a slot");
     }
 }

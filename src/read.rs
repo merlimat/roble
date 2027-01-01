@@ -526,11 +526,16 @@ pub(crate) trait View<F: Fs> {
         // no such step: a table written after the snapshot is not in its
         // version, so none it reads holds anything above it. The store's own
         // read sees everything, and takes the first version a seek finds.
+        //
+        // The newest version of the key is found by the key's hash, which is
+        // worked out once for both memtables and not at all while they are
+        // empty (`MemtableCursor::seek_newest`).
+        let mut hash = None;
         for held in self.memtables_each() {
             let memtable = held.borrow();
             covered = covered.max(covering_seq(memtable.tombstones(), user, seq));
             let mut cursor = memtable.cursor();
-            cursor.seek_ge(&memtable, target)?;
+            cursor.seek_newest(&memtable, target, &mut hash)?;
             while cursor.is_valid() {
                 let k = InternalKey::decode(cursor.key(&memtable))?;
                 if k.user_key != user {
