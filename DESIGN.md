@@ -2280,16 +2280,78 @@ Counted on the simulated filesystem over 60,000 batches at Oxia's settings,
 each 100 overwrites and a notification: compactions read 2.4 bytes and wrote
 1.5 for each byte flushed, where they had read 5.5 and written 4.6, and rising
 as L1 filled. L1 ended with 125 tables for 50 MB, where it had ended with 12.
-A store flushed little and often ends with far more. After 3,000 flushes of
+A store flushed little and often ended with far more. After 3,000 flushes of
 14 KB, L1 held 1,249 tables with a median of 2 KB, where it had held 2: each
-compaction adds a table past the last one, and a table is merged again only
-once L0 has something for it.
+compaction adds a table past the last one, and a table was merged again only
+once L0 had something for it. Such tables are now written again as one (next).
 
 How much it saves depends on how much of L1 is such tables. The bench's mix
 with notifications (N, in `bench/README.md`) became 2.05 times as fast over
 20 MiB of records, for half the CPU an operation, and 1.07 times over 200 MiB,
 which fill L1 by themselves. YCSB's mixes, whose writes go everywhere, run as
 they did.
+
+**Small tables that growing keys leave behind are written again as one, once.**
+Keys that only grow come out of every compaction out of L0 as one more small
+table. No later key falls into it, so it stays, and it goes down a level as it
+is (below). Nothing merged such tables any more, and Oxia's server, with two
+busy shards, had 750 of them after six minutes, where it had had 116 before,
+697 of them of notifications at a mean of 0.4 MB.
+
+`worth_joining` in `src/pick.rs` says which are worth it: a run of neighbours
+that are each under a quarter of what L1 cuts its tables at (1 MiB of 4), and
+which together come to three quarters of that, or to eight times the largest
+of them. The first writes a byte once more in all, where a compaction leaves a
+few hundred KB behind. The second is for a store flushed little and often,
+whose tables would take thousands to fill one: each time a byte is written
+again it lands in a table about eight times the last.
+
+No compaction is run for it. A run joins one that is due beside it:
+
+- **A compaction out of L0** reads the runs of L1 tables it would have left in
+  place (`Db::touched`). That is where such tables stand longest, since L1 may
+  never pass its allowance and give any up.
+- **A table that would be moved down** is written with the run it would lie in,
+  if that makes the run worth it (`landing_beside`). Where L1 is full of
+  records that meet L2, such a table leaves it at once, alone, and the run
+  forms in L2.
+
+What it must not do is undo the two rules around it, which are worth far more
+than fewer files are:
+
+- **Nothing new may lie between the tables of a run**, neither a key nor a
+  range deletion of L0's, and each has to be newer than the one before it. One
+  table in their place is then left alone as they were. Where keys come in no
+  order, the next one may land in any gap, and would have the whole of the one
+  table written again. With 300 keys so written, one a flush, each was written
+  96 times over without this, and once with it.
+- **The first and the last table L0 leaves in a stretch stay**, which ends an
+  output at each. A run never shares a table with L0's keys, which would count
+  it among the tables that are written again each time and send it down first.
+- **Its bytes are not counted into what keeping a table of L1 costs** (below).
+  The next compaction out of L0 does not read them.
+- **The size is L1's at every level.** To a level whose tables are twice as
+  large, or four times, every table L1 cut would be small.
+
+Counted on the simulated filesystem with Oxia's settings and table sizes, over
+4,000,000 records and 9,600,000 overwrites: 398 tables became 73, and
+compactions wrote 14.3 bytes for each byte flushed, where they had written
+14.0. With L0 compacted at four layers, 213 became 57, for 9.3 bytes and not
+9.0. Inserts in key order with a notification for every 50 went from 145 to 91,
+for 2.33 bytes and not 2.24. A store flushed every 16 KB had 919 and has 18.
+That is the price, each such byte written once more. In the bench's mix with
+notifications, at a 4 MiB memtable and two layers, it is 2.5% of the CPU an
+operation over 90 MiB of records and 4.6% over 20 MiB, where notifications are
+most of what is written. At four layers and in a load there was no difference
+to see. (Measured on a Mac, unlike the other figures here: six rounds beside
+two copies of the store before, five for the last two.)
+
+Two other rules were counted and not taken. Letting the last small table join
+every compaction until it is full is simpler, and wrote 27.5 bytes where 14.0
+had been, since it writes the same bytes at every compaction. Holding small
+tables back in L1 until a run forms there, and not joining them in L2, wrote
+2.53 bytes for the inserts in key order: records that meet L2 went down in
+their place.
 
 **Below L0 a compaction takes one table: the one whose overlap with the level
 below is the smallest share of its own size.** That overlap is what the merge
@@ -2321,8 +2383,10 @@ was: Pebble's move compaction, and RocksDB's trivial move. No block of it is
 read and nothing is written, its reader stays open, and the blocks of it the
 cache holds go on serving it, where a table written again came back cold.
 
-Two kinds of table are merged as before:
+Three kinds of table are merged as before:
 
+- **A small one that lands among small ones**, once they are worth writing
+  again as one (above).
 - **One that holds a deletion**, of a key or of a range, which its properties
   count. A merge into a level with nothing under the table drops the
   deletion, and a table moved with it would keep it until something else

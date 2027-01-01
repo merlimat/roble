@@ -3045,3 +3045,264 @@ async fn a_snapshot_reads_a_table_moved_after_it_was_made() {
         assert_eq!(now.map(|f| f.value), Some(b"v".to_vec()));
     }
 }
+
+/// Flushes one table of `write` and compacts it into L1 by itself.
+async fn into_l1<F: Fs>(db: &roble::Db<F>, write: impl FnOnce(&mut Batch)) -> Vec<u64> {
+    let mut batch = Batch::new();
+    write(&mut batch);
+    let table = flush_batch(db, &mut batch).await;
+    db.compact(0, &[table]).await.expect("compact into L1")
+}
+
+/// The first and the last key of each table of a level, in its order.
+fn bounds_at<F: Fs>(db: &roble::Db<F>, level: u32) -> Vec<String> {
+    let versions = db.versions();
+    let tables = versions.version.level(level).iter();
+    tables
+        .map(|t| {
+            let (low, high) = (t.smallest_user_key(), t.largest_user_key());
+            let (low, high) = (low.expect("smallest"), high.expect("largest"));
+            format!("{}..{}", low.escape_ascii(), high.escape_ascii())
+        })
+        .collect()
+}
+
+/// A compaction out of L0 writes small tables of L1 it has nothing for again
+/// as one, once there are enough of them side by side. The first and the last
+/// of them stay where they are, so that no new key gets into that one table.
+#[compio::test]
+async fn small_tables_l0_has_nothing_for_are_written_again_as_one() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    for i in 0..12 {
+        into_l1(&db, |b| b.put(format!("m{i:02}").as_bytes(), b"v").unwrap()).await;
+    }
+    let before = level(&db, 1);
+    assert_eq!(before.len(), 12, "a table for each key");
+
+    let outputs = into_l1(&db, |b| {
+        b.put(b"a", b"v").unwrap();
+        b.put(b"z", b"v").unwrap();
+    })
+    .await;
+
+    assert_eq!(
+        bounds_at(&db, 1),
+        ["a..a", "m00..m00", "m01..m10", "m11..m11", "z..z"]
+    );
+    let after = [outputs[0], before[0], outputs[1], before[11], outputs[2]];
+    assert_eq!(level(&db, 1), after, "the first and the last stayed");
+    let mut model: Model = (0..12)
+        .map(|i| (format!("m{i:02}").into_bytes(), b"v".to_vec()))
+        .collect();
+    model.insert(b"a".to_vec(), b"v".to_vec());
+    model.insert(b"z".to_vec(), b"v".to_vec());
+    settled_as(&db, &model, "after the compaction").await;
+
+    drop(db);
+    env.sim().crash();
+    let db = open_unscheduled(&env, &dir).await;
+    settled_as(&db, &model, "after a crash and a reopen").await;
+}
+
+/// Small tables with something new between them are not written as one: the
+/// next key to come there would take all of it. A new key parts them, and so
+/// does a range deletion.
+#[compio::test]
+async fn small_tables_on_two_sides_of_something_new_are_left_apart() {
+    type Writes = fn(&mut Batch);
+    let a_key: Writes = |b| b.put(b"m11+", b"v").unwrap();
+    let a_range: Writes = |b| b.delete_range(b"m11+", b"m11-").unwrap();
+    for (between, new) in [(a_key, Some("m11+..m11+")), (a_range, None)] {
+        let env = SimEnv::new();
+        let dir = PathBuf::from("/db");
+        let db = create_unscheduled(&env, &dir).await;
+        for i in 0..24 {
+            into_l1(&db, |b| b.put(format!("m{i:02}").as_bytes(), b"v").unwrap()).await;
+        }
+        into_l1(&db, |b| {
+            b.put(b"a", b"v").unwrap();
+            between(b);
+            b.put(b"z", b"v").unwrap();
+        })
+        .await;
+
+        let mut want = vec!["a..a", "m00..m00", "m01..m10", "m11..m11"];
+        want.extend(new);
+        want.extend(["m12..m12", "m13..m22", "m23..m23", "z..z"]);
+        assert_eq!(bounds_at(&db, 1), want);
+    }
+}
+
+/// The deletions of small tables written again as one go on hiding what is
+/// below them, those of a key and those of a range.
+#[compio::test]
+async fn small_tables_written_as_one_keep_the_deletions_they_need() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    old_in_l2(&db, &["m03", "m05", "m06", "m08"]).await;
+    for i in 0..20 {
+        let key = format!("m{i:02}").into_bytes();
+        into_l1(&db, |b| match i {
+            3 => b.delete(&key).unwrap(),
+            5 => b.delete_range(&key, b"m07").unwrap(),
+            6 => b.put(b"m07", b"new").unwrap(),
+            _ => b.put(&key, b"new").unwrap(),
+        })
+        .await;
+    }
+    let mut model = contents(&db).await;
+    assert!(!model.contains_key(b"m03".as_slice()) && !model.contains_key(b"m06".as_slice()));
+
+    into_l1(&db, |b| {
+        b.put(b"a", b"new").unwrap();
+        b.put(b"z", b"new").unwrap();
+    })
+    .await;
+
+    assert_eq!(
+        bounds_at(&db, 1),
+        ["a..a", "m00..m00", "m01..m18", "m19..m19", "z..z"]
+    );
+    let held: Vec<(String, String)> = range_deletions_at(&env, &dir, &db, 1)
+        .into_iter()
+        .map(|(start, end, _)| (start, end))
+        .collect();
+    assert_eq!(held, [("m05".to_string(), "m07".to_string())]);
+    model.insert(b"a".to_vec(), b"new".to_vec());
+    model.insert(b"z".to_vec(), b"new".to_vec());
+    settled_as(&db, &model, "after the compaction").await;
+}
+
+/// A table that would be moved down to lie among small tables is written with
+/// them as one instead, once there are enough of them on either side of it.
+#[compio::test]
+async fn a_table_moved_among_small_ones_is_written_as_one_with_them() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let db = create_unscheduled(&env, &dir).await;
+    let mut l1 = Vec::new();
+    for i in 0..12 {
+        l1.extend(into_l1(&db, |b| b.put(format!("m{i:02}").as_bytes(), b"v").unwrap()).await);
+    }
+    let model = contents(&db).await;
+
+    // Every other one first, and those that go between them after.
+    for i in [0, 2, 4, 6, 8, 10, 1] {
+        let moved = db.compact(1, &[l1[i]]).await.expect("compact into L2");
+        assert_eq!(moved, [l1[i]], "too few of them yet, at {i}");
+    }
+    for i in [3, 5, 7, 9, 11] {
+        db.compact(1, &[l1[i]]).await.expect("compact into L2");
+        settled_as(&db, &model, &format!("after {i}")).await;
+    }
+    assert_eq!(bounds_at(&db, 2), ["m00..m10", "m11..m11"]);
+}
+
+/// What is small is small to L1. A table that is not is moved further down
+/// however many like it lie there, though a table of that level is larger.
+#[compio::test]
+async fn tables_that_are_not_small_to_l1_are_moved_and_stay_as_they_are() {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    // 8 KiB in L1, 16 in L2 and 32 in L3.
+    let options = Options::new()
+        .create_if_missing(true)
+        .disable_automatic_compactions(true)
+        .target_file_size(4 << 10)
+        .compression(roble::Codec::None);
+    let db = roble::open_with(&env, &dir, options).await.expect("create");
+    let mut tables = Vec::new();
+    for i in 0..12 {
+        let key = format!("m{i:02}");
+        let value = [b'v'; 2 << 10];
+        let table = one_output(into_l1(&db, |b| b.put(key.as_bytes(), &value).unwrap()).await);
+        for from in 1..=2 {
+            let moved = db.compact(from, &[table]).await.expect("compact");
+            assert_eq!(moved, [table], "out of L{from}");
+        }
+        tables.push(table);
+    }
+    assert_eq!(level(&db, 3), tables);
+}
+
+/// Writes 300 keys of 4 KiB in the order `nth` gives, each in a flush of its
+/// own that a compaction takes to L1, and to L2 too if `deeper`, beside a key
+/// that every flush writes. Says how many tables hold them at the most, and
+/// how many times over compactions wrote them.
+async fn one_key_a_flush(nth: impl Fn(usize) -> usize, deeper: bool) -> (usize, f64) {
+    let env = SimEnv::new();
+    let dir = PathBuf::from("/db");
+    let options = Options::new()
+        .create_if_missing(true)
+        .disable_automatic_compactions(true)
+        .compression(roble::Codec::None);
+    let db = roble::open_with(&env, &dir, options).await.expect("create");
+    // Never written again, so the two sides of it never share a table.
+    into_l1(&db, |b| b.put(b"b", b"v").unwrap()).await;
+
+    let (mut most, mut written) = (0, 0);
+    let mut model: Model = [(b"b".to_vec(), b"v".to_vec())].into();
+    let mut known = std::collections::BTreeSet::new();
+    for n in 0..300 {
+        let key = format!("m{:03}", nth(n)).into_bytes();
+        let value = vec![b'v'; 4 << 10];
+        let outputs = into_l1(&db, |b| {
+            b.put(b"a", b"v").unwrap();
+            b.put(&key, &value).unwrap();
+        })
+        .await;
+        model.insert(b"a".to_vec(), b"v".to_vec());
+        model.insert(key, value);
+        if deeper {
+            let of_it = outputs.last().copied().expect("an output");
+            db.compact(1, &[of_it]).await.expect("compact into L2");
+        }
+        let versions = db.versions();
+        let tables = versions.version.levels().flat_map(|(_, tables)| tables);
+        let of_them: Vec<_> = tables
+            .filter(|t| t.smallest_user_key().expect("smallest")[0] == b'm')
+            .collect();
+        most = most.max(of_them.len());
+        for t in of_them {
+            if known.insert(t.file_num) {
+                written += t.size;
+            }
+        }
+    }
+    settled_as(&db, &model, "at the end").await;
+    (most, written as f64 / (300 * (4 << 10)) as f64)
+}
+
+/// Keys that only grow leave a small table behind at every compaction, and
+/// those do not pile up, in L1 or in the level a compaction moves them to.
+/// Nor is each of them written again and again until a table is full of
+/// them: a byte is written once as it comes, and then each time it lands in
+/// a table about eight times the last.
+#[compio::test]
+async fn small_tables_of_growing_keys_do_not_pile_up() {
+    for deeper in [false, true] {
+        let (most, written) = one_key_a_flush(|n| n, deeper).await;
+        assert!(most <= 30, "{most} tables at once, deeper: {deeper}");
+        assert!(
+            written < 4.0,
+            "written {written:.1} times, deeper: {deeper}"
+        );
+    }
+}
+
+/// Small tables whose keys came in no order are left as they are. A later key
+/// lands between any two of them, and would have the whole of the one table
+/// written again that they had become.
+#[compio::test]
+async fn small_tables_of_keys_in_no_order_are_not_written_again() {
+    for deeper in [false, true] {
+        let (_, written) = one_key_a_flush(|n| n * 179 % 300, deeper).await;
+        assert!(
+            written < 1.5,
+            "written {written:.1} times, deeper: {deeper}"
+        );
+    }
+}

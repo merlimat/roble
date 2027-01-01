@@ -553,6 +553,31 @@ async fn a_table_of_l1_that_costs_more_to_keep_than_to_move_goes_first() {
 }
 
 #[compio::test]
+async fn small_tables_written_as_one_say_nothing_of_what_keeping_a_table_costs() {
+    // As `two_of_three_written_again` has it, with twelve small tables in the
+    // place of `r`. The compaction out of L0 has nothing for them, and writes
+    // the ten between the first and the last again as one. The next one will
+    // not, so their bytes do not count into what keeping `s` costs, which
+    // stays under the three times its size it meets in L2.
+    let (_env, db) = empty().await;
+    table_in(&db, 2, "q", 10).await;
+    table_in(&db, 2, "s", 70).await;
+    table_in(&db, 1, "q", 20).await;
+    for i in 0..12 {
+        table_in(&db, 1, &format!("r{}", (b'a' + i) as char), 5).await;
+    }
+    table_in(&db, 1, "s", 20).await;
+    let l0 = [
+        table_in(&db, 0, "q", 10).await,
+        table_in(&db, 0, "s", 10).await,
+    ];
+    let outputs = db.compact(0, &l0).await.expect("compact");
+    assert_eq!(outputs.len(), 3, "`q`, ten of the small ones and `s`");
+
+    assert_eq!(out_of_l1(&db).await, "qrrrs");
+}
+
+#[compio::test]
 async fn a_store_just_opened_goes_by_the_share_below_until_l0_is_compacted() {
     // What the last compaction out of L0 read is not on the disk. Without it
     // no table costs anything to keep, and the first one to run after the

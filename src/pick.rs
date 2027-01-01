@@ -39,6 +39,11 @@
 //! the store has learned of its tables, from the ones it wrote and the ones
 //! it opened. That is a function of the store's history, and replays with it.
 //!
+//! **Which small tables are worth writing again as one** is decided here too
+//! ([`worth_joining`]), from their sizes and their sequence numbers. No
+//! compaction is picked for their sake: they join one that runs beside them
+//! (`crate::compact`).
+//!
 //! **What runs it.** A flush, through [`Db::maybe_compact`]: a flush is
 //! what fills L0, so it is where the store notices it has too much in it.
 //! That waited on the cooperative execution of `crate::work`, because a
@@ -56,6 +61,7 @@
 //! whole job is to make the same decision twice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use roble_format::manifest::NUM_LEVELS;
 use roble_format::rangedel::Tombstone;
@@ -63,7 +69,7 @@ use roble_format::rangedel::Tombstone;
 use crate::env::Fs;
 use crate::error::Result;
 use crate::open::Db;
-use crate::version::{Table, Version, partition};
+use crate::version::{Table, Version, partition, starting_below};
 
 /// How deep L0 may grow, in layers, before a write waits for it to drain.
 ///
@@ -434,6 +440,84 @@ fn inputs_at(version: &Version, level: u32, last: OutOfL0) -> Vec<u64> {
         })
         .map(|(_, t)| vec![t.file_num])
         .unwrap_or_default()
+}
+
+/// A table this many times smaller than a full one is small: worth writing
+/// again only to have fewer of them (§9).
+const SMALL: u64 = 4;
+
+/// How many times the largest of a run of small tables all of it has to be,
+/// to be worth writing again as one (§9).
+///
+/// Each time a byte is written again for this it lands in a table about this
+/// many times the one it was in, so it takes few times to fill one. A lower
+/// number writes more often, and a higher one leaves more tables standing.
+const JOIN: u64 = 8;
+
+/// Of `tables`, neighbours in one level, the runs worth writing again as one
+/// table, `full` being the size a compaction into L1 cuts its outputs at.
+///
+/// A run is of small tables, and is worth it once together they about fill a
+/// table, or are [`JOIN`] times the largest of them. The first writes a byte
+/// once more in all where the tables are not tiny, and the second keeps tiny
+/// ones, which would take thousands to fill a table, from piling up.
+///
+/// Each table of a run is newer than the one before it, which is how keys
+/// that only grow leave them, and no later key comes between those. Where
+/// keys come in no order the next may land anywhere, and would take all of
+/// what the small tables had become along, where it took none of them.
+///
+/// `full` is L1's at every level. What L1 cuts is small to a level further
+/// down, and a table is moved there for not being written again.
+pub(crate) fn worth_joining(tables: &[&Table], full: u64) -> Vec<Range<usize>> {
+    let small = full / SMALL;
+    // The runs to look at, the first one last.
+    let mut left = Vec::new();
+    let mut end = 0;
+    for growing in tables.chunk_by(|a, b| a.largest_seq_num < b.largest_seq_num) {
+        left.push(end..end + growing.len());
+        end += growing.len();
+    }
+    left.reverse();
+
+    let mut runs = Vec::new();
+    while let Some(run) = left.pop() {
+        let Some(at) = run.clone().max_by_key(|&i| tables[i].size) else {
+            continue;
+        };
+        let largest = tables[at].size;
+        let all: u64 = tables[run.clone()].iter().map(|t| t.size).sum();
+        // Short of a full table by a small one, which the next might not fit.
+        if largest < small && all >= (full - small).min(JOIN * largest) {
+            runs.push(run);
+        } else {
+            // There may still be one on either side of its largest table.
+            left.push(at + 1..run.end);
+            left.push(run.start..at);
+        }
+    }
+    runs
+}
+
+/// The tables of `there`, the level below `table`'s, that are worth writing
+/// again with it as one, where it meets none of them and would be moved in
+/// between: small ones on either side of it ([`worth_joining`]).
+pub(crate) fn landing_beside<'t>(
+    table: &Table,
+    there: &'t [Table],
+    full: u64,
+) -> Result<&'t [Table]> {
+    let at = starting_below(there, table.smallest_user_key()?)?;
+    let small = |t: &&Table| t.size < full / SMALL;
+    let from = at - there[..at].iter().rev().take_while(small).count();
+    let to = at + there[at..].iter().take_while(small).count();
+    let mut with_it: Vec<&Table> = there[from..to].iter().collect();
+    with_it.insert(at - from, table);
+    let run = worth_joining(&with_it, full)
+        .into_iter()
+        .find(|run| run.contains(&(at - from)));
+    // The run without `table` itself, which is not in `there`.
+    Ok(run.map_or(&[], |run| &there[from + run.start..from + run.end - 1]))
 }
 
 /// The bytes of `below` a compaction of `table` would take along with it.
@@ -817,5 +901,95 @@ mod tests {
         let in_l1: &[Tombstone] = &[deletion("k1", "k4", 90)];
         let found = hidden(&v, &known(&[(11, in_l1)]), |_| false).expect("hidden");
         assert_eq!(found, [(2, 21)], "only the levels below 11's");
+    }
+
+    /// A table of one key, at one sequence number.
+    fn of(file_num: u64, key: &str, size: u64, seq_num: u64) -> Table {
+        let table = table(file_num, key, key, (seq_num, seq_num), false);
+        Table {
+            size,
+            ..meta(&table)
+        }
+    }
+
+    /// Which of a stretch of tables of these sizes, each newer than the one
+    /// before it, are worth writing again as one, where a full table is 400:
+    /// the sizes of each run.
+    fn joined(sizes: &[u64]) -> Vec<&[u64]> {
+        let tables: Vec<Table> = (1..).zip(sizes).map(|(n, s)| of(n, "k", *s, n)).collect();
+        let tables: Vec<&Table> = tables.iter().collect();
+        let runs = worth_joining(&tables, 400).into_iter();
+        runs.map(|run| &sizes[run]).collect()
+    }
+
+    #[test]
+    fn small_tables_are_worth_joining_once_they_about_fill_a_table() {
+        assert_eq!(joined(&[75, 75, 75, 74]), Vec::<&[u64]>::new());
+        assert_eq!(joined(&[75, 75, 75, 75]), [[75; 4]]);
+        // A quarter of a full table is not small, and none beside it is worth
+        // writing with it. It parts those on either side of it.
+        assert_eq!(joined(&[100, 100, 100, 100]), Vec::<&[u64]>::new());
+        assert_eq!(joined(&[75, 75, 100, 75, 75]), Vec::<&[u64]>::new());
+        let apart = [90, 90, 90, 90, 350, 80, 80, 80, 80];
+        assert_eq!(joined(&apart), [&apart[..4], &apart[5..]]);
+    }
+
+    #[test]
+    fn tiny_tables_are_worth_joining_at_eight_times_the_largest() {
+        assert_eq!(joined(&[2; 7]), Vec::<&[u64]>::new());
+        assert_eq!(joined(&[2; 8]), [[2; 8]]);
+        // What the last ones became is too large to be written again for
+        // these few, and they wait for more of them.
+        assert_eq!(joined(&[16, 16, 2, 2, 2]), Vec::<&[u64]>::new());
+        let more = [16, 16, 2, 2, 2, 2, 2, 2, 2, 2];
+        assert_eq!(joined(&more), [&more[2..]]);
+        // Until there are eight of those too.
+        let most = [[16; 7].as_slice(), &[2; 8]].concat();
+        assert_eq!(joined(&most), [&most[..]]);
+    }
+
+    #[test]
+    fn small_tables_are_worth_joining_only_where_each_is_newer_than_the_last() {
+        // Where each run starts and ends, of tables of these ages.
+        let joined = |ages: &[u64]| -> Vec<(usize, usize)> {
+            let tables: Vec<Table> = ages.iter().map(|age| of(1, "k", 90, *age)).collect();
+            let tables: Vec<&Table> = tables.iter().collect();
+            let runs = worth_joining(&tables, 400).into_iter();
+            runs.map(|run| (run.start, run.end)).collect()
+        };
+        assert_eq!(joined(&[1, 2, 3, 4, 5, 6, 7, 8]), [(0, 8)]);
+        // Two sets of keys that grow, one after the other.
+        assert_eq!(joined(&[2, 4, 6, 8, 1, 3, 5, 7]), [(0, 4), (4, 8)]);
+        // One that grows, where the keys beside it came in no order.
+        assert_eq!(joined(&[9, 2, 1, 3, 4, 5, 6, 0]), [(2, 7)]);
+        assert_eq!(joined(&[4, 8, 1, 5, 7, 2, 6, 3]), []);
+    }
+
+    #[test]
+    fn a_table_lands_beside_the_small_ones_it_is_worth_writing_with() {
+        // `f` to `i`, with a large table on either side and more small ones
+        // past those.
+        let there = [
+            of(1, "a", 90, 10),
+            of(2, "b", 300, 20),
+            of(3, "f", 60, 30),
+            of(4, "g", 60, 40),
+            of(5, "h", 60, 50),
+            of(6, "i", 60, 60),
+            of(7, "k", 300, 70),
+            of(8, "l", 90, 80),
+        ];
+        let beside = |key: &str, size: u64, age: u64| -> Vec<u64> {
+            let landed = landing_beside(&of(9, key, size, age), &there, 400).expect("bounds");
+            landed.iter().map(|t| t.file_num).collect()
+        };
+        for (key, age) in [("e", 25), ("f+", 35), ("h+", 55), ("j", 65)] {
+            assert_eq!(beside(key, 60, age), [3, 4, 5, 6], "at {key}");
+        }
+        assert_eq!(beside("g+", 50, 45), [0u64; 0], "not enough yet");
+        assert_eq!(beside("g+", 100, 45), [0u64; 0], "not small itself");
+        assert_eq!(beside("g+", 60, 99), [0u64; 0], "newer than the next");
+        assert_eq!(beside("a+", 60, 15), [0u64; 0], "one small one beside it");
+        assert_eq!(beside("z", 60, 90), [0u64; 0], "after them all");
     }
 }
