@@ -95,7 +95,10 @@ since its writes are not synced and a checkpoint without it may miss them.
 With the WAL off a checkpoint is taken flushed, by roble's own `checkpoint`
 and by Pebble's runner calling `Flush` first, as Oxia does before it takes
 one: Pebble's checkpoint copies only tables then. A `cpcheck` in such a turn
-flushes the checkpoint's store before it closes it, for its puts to last.
+flushes the checkpoint's store before it closes it, for its puts to last. With
+the WAL on, Pebble's runner flushes first only when Pebble has made no version
+edit since it opened the store, since the pinned version then copies an empty
+MANIFEST, which neither engine opens (cockroachdb/pebble#6254).
 
 Beside the map, each engine checks the order its store keeps: what lies above
 is newer than what it overlaps below. Compactions rely on that order, and so do

@@ -36,7 +36,8 @@
 // what roble opens next is laid out the way Pebble chose. A segment that
 // starts "segment wal-off" runs with DisableWAL, as Oxia runs Pebble, and
 // flushes before each checkpoint and before closing a checkpoint it wrote
-// to, as Oxia flushes before it takes one and before it closes. Pebble's
+// to, as Oxia flushes before it takes one and before it closes. With the WAL
+// on, only a checkpoint Pebble would leave unusable is flushed first. Pebble's
 // own level check runs on every version it installs, its open's included,
 // so what roble left is checked as it is opened.
 //
@@ -54,6 +55,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -615,6 +617,12 @@ func main() {
 		cs.Levels[0] = block.NoCompression
 		return cs
 	})
+	// Whether Pebble has started a MANIFEST since it opened the store, which
+	// a checkpoint needs. Set from Pebble's own goroutines too.
+	var manifestStarted atomic.Bool
+	opts.EventListener = &pebble.EventListener{
+		ManifestCreated: func(pebble.ManifestCreateInfo) { manifestStarted.Store(true) },
+	}
 	// Writes are not synced unless the turn may be killed: what the other
 	// engine opens next is what this one left, through the page cache, and a
 	// machine crash is not the subject (SimFs is).
@@ -706,7 +714,18 @@ func main() {
 			// With the WAL off the memtable's writes are in nothing a
 			// checkpoint copies: flushed first, as Oxia flushes before it
 			// takes one.
-			if walOff {
+			//
+			// With it on, flushed only if Pebble has made no version edit
+			// since it opened the store, as when it found no log to replay:
+			// a roble turn with the WAL off leaves none. Pebble starts its
+			// MANIFEST at the first edit, and until then its checkpoint
+			// copies an empty one, which Pebble refuses to open as roble
+			// does. A flush makes an edit, of an empty memtable too. The
+			// other checkpoints are not flushed, so that they carry a log
+			// with writes in it. Pebble's master has the fix
+			// (cockroachdb/pebble#6254, commit dc2b384cab) and v2.1.7 does
+			// not: this can go once the pin has it.
+			if walOff || !manifestStarted.Load() {
 				err = db.Flush()
 			}
 			// The log flushed and synced first: a turn not killed writes
@@ -774,6 +793,9 @@ func cpcheck(opts *pebble.Options, dir string, args []string, taken map[string]c
 	// an empty map.
 	opts = opts.Clone()
 	opts.ErrorIfNotExists = true
+	// A clone shares the listener, which is to hear of the store's MANIFEST
+	// and not of this one's.
+	opts.EventListener = nil
 	db, err := pebble.Open(checkpointDir(dir, id), opts)
 	if err != nil {
 		return fmt.Errorf("Pebble could not open checkpoint %s, taken in segment %d: %w", id, cp.segment, err)
