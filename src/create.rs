@@ -133,44 +133,46 @@ pub(crate) async fn make_dir<F: Fs>(fs: &F, dir: &Path) -> Result<()> {
 
 /// Writes an empty database into `dir`, whose listing is `names`.
 ///
-/// Refuses a directory holding any `marker.` file, unless it is the remains
-/// of a creation that did not finish. Two markers are what this is about to
-/// write, so one already there means either a database whose manifest marker
-/// is missing — which this would be overwriting — or a creation that
-/// stopped between its two markers. That one is finished rather than
-/// refused: a refusal would leave a directory that neither `open` nor this
-/// will ever touch again, where the database it was meant to be holds
-/// nothing anyone wrote ([`unfinished`]).
+/// Goes ahead only if every database file there is one that a creation or a
+/// destroy leaves when it stops, and that holds nothing anyone wrote: `LOCK`, a
+/// MANIFEST, an empty log, and the format marker this is about to write. Any
+/// other, above all a table or a log that is not empty, may belong to a
+/// database that lost its manifest marker, or both markers. A creation would
+/// empty its log 2, and the open would sweep its tables.
+///
+/// A directory refused here is one nothing will open until somebody clears it,
+/// so what stopped halfway must not be. All of it is written whole again, or
+/// swept as the open that creates ends.
+///
+/// A file no database owns ([`files::is_database_file`]) decides nothing: a
+/// caller may keep one of its own in the directory, as Oxia does, and a
+/// creation writes over none of them.
 pub(crate) async fn create<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<()> {
-    if let Some(marker) = names.iter().find(|n| n.starts_with("marker."))
-        && !unfinished(fs, dir, names).await?
-    {
-        return Err(Error::Unsupported(format!(
-            "will not create a database in {}: it already holds {marker}",
-            dir.display()
-        )));
-    }
-
-    // A MANIFEST that no marker names, beside no marker at all, is what a
-    // destroy leaves when it stops once its own marker is gone
-    // (`crate::destroy`). It goes before anything is written here, and
-    // durably before either marker can be: were this creation to stop between
-    // its two markers with that file still there, the next open would find a
-    // database file no creation writes and refuse the directory for good
-    // ([`unfinished`]). Nothing is lost that was not about to be, since the
-    // sweep that ends a creating open removes such a file anyway. The
-    // creation's own MANIFEST is left to be written over, as it always was.
-    if !names.iter().any(|n| n.starts_with("marker.")) {
-        let own = files::manifest_filename(MANIFEST_NUM);
-        let mut removed = false;
-        for name in names.iter().filter(|n| **n != own) {
-            if files::parse_filename(name).is_some_and(|p| p.file_type == FileType::Manifest) {
-                fs.remove(&dir.join(name)).await?;
-                removed = true;
+    let format_marker = files::marker_filename(
+        MARKER_FORMAT_VERSION,
+        1,
+        &files::format_version_value(FORMAT_VERSION_PIN),
+    );
+    for name in names {
+        let holds_nothing = match files::parse_filename(name).map(|p| p.file_type) {
+            Some(FileType::Lock | FileType::Manifest) => true,
+            Some(FileType::Log) => {
+                let log = fs
+                    .open(&dir.join(name), crate::env::Access::ReadOnly)
+                    .await?;
+                let len = log.len().await;
+                log.close().await?;
+                len? == 0
             }
-        }
-        if removed {
-            fs.sync_dir(dir).await?;
+            Some(_) => false,
+            None => *name == format_marker || !files::is_database_file(name),
+        };
+        if !holds_nothing {
+            return Err(Error::Unsupported(format!(
+                "will not create a database in {}: it holds {name}, so it may be a database that \
+                 lost a marker; none of its files was changed",
+                dir.display()
+            )));
         }
     }
 
@@ -234,50 +236,6 @@ pub(crate) async fn write_manifest<F: Fs>(
     writer.write_record(&edit.encode())?;
     write_file(fs, &dir.join(&manifest), writer.as_bytes()).await?;
     Ok(manifest)
-}
-
-/// Whether the database files in `names` are what a creation that stopped
-/// before its manifest marker leaves, and nothing else.
-///
-/// Only this creation's own files, by name — no table, no other log or
-/// MANIFEST, and the format marker at the iteration and value written above
-/// — and the log empty. A database that lost its manifest marker after a
-/// write reached the log has the same names, and the empty log is what
-/// tells the two apart: writing over that log would discard an acknowledged
-/// write. Anything a database grows beyond this, a table or a second log,
-/// is a name a creation never writes. Everything here is rewritten whole, so
-/// what the leftovers hold beyond their names does not matter.
-///
-/// A file no database owns ([`files::is_database_file`]) decides nothing: a caller
-/// may keep one of its own in the directory, as Oxia does, and a creation
-/// writes over none of them.
-async fn unfinished<F: Fs>(fs: &F, dir: &Path, names: &[String]) -> Result<bool> {
-    let log = files::log_filename(LOG_NUM);
-    let own = [
-        "LOCK".to_string(),
-        files::manifest_filename(MANIFEST_NUM),
-        log.clone(),
-        files::marker_filename(
-            MARKER_FORMAT_VERSION,
-            1,
-            &files::format_version_value(FORMAT_VERSION_PIN),
-        ),
-    ];
-    if names
-        .iter()
-        .any(|n| files::is_database_file(n) && !own.contains(n))
-    {
-        return Ok(false);
-    }
-    if !names.contains(&log) {
-        return Ok(true);
-    }
-    let disk = fs
-        .open(&dir.join(&log), crate::env::Access::ReadOnly)
-        .await?;
-    let len = disk.len().await;
-    disk.close().await?;
-    Ok(len? == 0)
 }
 
 /// Writes `bytes` to a new file and makes both the bytes and the name

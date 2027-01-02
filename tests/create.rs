@@ -366,7 +366,7 @@ async fn creation_will_not_write_over_a_log_that_holds_a_write() {
         .await
         .expect_err("a log holding a write is not a creation's leftovers");
     assert!(
-        err.to_string().contains("marker.format-version.000001.016"),
+        err.to_string().contains("it holds 000002.log"),
         "the refusal should name what is in the way: {err}"
     );
 }
@@ -414,7 +414,7 @@ async fn creation_will_not_write_over_a_database_missing_its_marker() {
         .await
         .expect_err("a database missing its marker is not a directory to create in");
     assert!(
-        err.to_string().contains("marker.format-version"),
+        err.to_string().contains(".sst"),
         "the refusal should name what is in the way: {err}"
     );
     assert_eq!(
@@ -422,6 +422,139 @@ async fn creation_will_not_write_over_a_database_missing_its_marker() {
         before,
         "a refused creation should have written nothing"
     );
+}
+
+/// A database that lost both of its markers looks like a directory with no
+/// database in it, and a creation there would drop what it holds. It is refused
+/// with every file as it was: with the markers back, it opens whole.
+#[compio::test]
+async fn creation_will_not_write_over_a_database_missing_both_its_markers() {
+    let dir = PathBuf::from("/db");
+    for (case, flushed, logged) in [
+        ("a table", true, false),
+        ("a log that holds a write", false, true),
+        ("both", true, true),
+    ] {
+        let env = SimEnv::new();
+        let fs: &SimFs = env.sim();
+        let db = roble::open_with(&env, &dir, creating())
+            .await
+            .expect("create");
+        let mut keys: Vec<&[u8]> = Vec::new();
+        if flushed {
+            db.put(b"flushed", b"v").await.expect("put");
+            db.flush().await.expect("flush").expect("a table");
+            keys.push(b"flushed");
+        }
+        if logged {
+            db.put(b"logged", b"v").await.expect("put");
+            keys.push(b"logged");
+        }
+        db.close().await.expect("close");
+        let (markers, left): (Vec<String>, Vec<String>) = listing(fs, &dir)
+            .await
+            .into_iter()
+            .partition(|n| n.starts_with("marker."));
+        assert_eq!(left.iter().any(|n| n.ends_with(".sst")), flushed, "{case}");
+        for marker in &markers {
+            fs.remove(&dir.join(marker)).await.expect("remove");
+        }
+        let held = |fs: &SimFs| -> Vec<Option<Vec<u8>>> {
+            left.iter().map(|n| fs.durable(&dir.join(n))).collect()
+        };
+        let before = held(fs);
+
+        let err = roble::open_with(&env, &dir, creating())
+            .await
+            .expect_err("a database without its markers is not a directory to create in");
+        assert!(
+            left.iter().any(|n| {
+                (n.ends_with(".sst") || n.ends_with(".log"))
+                    && err.to_string().contains(&format!("it holds {n},"))
+            }),
+            "{case}: the refusal should name what is in the way: {err}"
+        );
+        assert_eq!(listing(fs, &dir).await, left, "{case}");
+        assert_eq!(held(fs), before, "{case}: a file was written over");
+
+        for marker in &markers {
+            write_beside(fs, &dir.join(marker), b"").await;
+        }
+        let db = roble::open(&env, &dir).await.expect("open");
+        for key in keys {
+            let found = db.get(key, Comparison::Equal).await.expect("get");
+            assert!(found.is_some(), "{case}: {}", key.escape_ascii());
+        }
+    }
+}
+
+/// Files that hold nothing anyone wrote: empty logs, MANIFESTs, and one of the
+/// caller's, with the format marker of a creation that stopped and without.
+#[compio::test]
+async fn creation_goes_ahead_beside_files_that_hold_nothing() {
+    for marked in [false, true] {
+        let env = SimEnv::new();
+        let dir = PathBuf::from("/db");
+        let fs: &SimFs = env.sim();
+        fs.mkdir_all(&dir).await.expect("mkdir");
+        for (name, bytes) in [
+            ("000002.log", &b""[..]),
+            ("000007.log", b""),
+            ("MANIFEST-000001", b"cut sh"),
+            ("MANIFEST-000006", b"cut sh"),
+            ("oxia-key-encoding-format", b"natural"),
+        ] {
+            write_beside(fs, &dir.join(name), bytes).await;
+        }
+        if marked {
+            write_beside(fs, &dir.join("marker.format-version.000001.016"), b"").await;
+        }
+        let db = roble::open_with(&env, &dir, creating())
+            .await
+            .expect("create");
+        db.put(b"key", b"value").await.expect("put");
+        db.close().await.expect("close");
+        let db = roble::open(&env, &dir).await.expect("open");
+        assert!(
+            db.get(b"key", Comparison::Equal)
+                .await
+                .expect("get")
+                .is_some()
+        );
+        assert_eq!(
+            fs.durable(&dir.join("oxia-key-encoding-format")),
+            Some(b"natural".to_vec())
+        );
+    }
+}
+
+/// What else a database has, alone in the directory: not data, but no stopped
+/// creation leaves it, so it says that there was more.
+#[compio::test]
+async fn creation_will_not_go_ahead_beside_another_file_of_a_database() {
+    let dir = PathBuf::from("/db");
+    for name in [
+        "marker.format-version.000003.016",
+        "marker.format-version.000001.015",
+        "000004.sst",
+        "000004.blob",
+        "000004-001.log",
+        "OPTIONS-000003",
+        "temporary.000003.dbtmp",
+        "CURRENT",
+    ] {
+        let env = SimEnv::new();
+        let fs: &SimFs = env.sim();
+        fs.mkdir_all(&dir).await.expect("mkdir");
+        write_beside(fs, &dir.join(name), b"").await;
+        let err = roble::open_with(&env, &dir, creating())
+            .await
+            .expect_err(name);
+        assert!(err.to_string().contains(name), "{name}: {err}");
+        let mut left = listing(fs, &dir).await;
+        left.retain(|n| n != "LOCK");
+        assert_eq!(left, [name]);
+    }
 }
 
 #[compio::test]

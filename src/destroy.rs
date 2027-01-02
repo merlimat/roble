@@ -53,8 +53,8 @@
 //!    writes again for a database that holds nothing.
 //! 3. Once they are durably gone, the manifest marker. An older one that a
 //!    crash brought back would be current again. Without a marker there is no
-//!    database, and a creation removes the MANIFEST that stays before it
-//!    writes its own (`crate::create`), so that it can stop as well.
+//!    database, and a creation goes ahead beside the MANIFEST that stays
+//!    (`crate::create`), which the open sweeps.
 //! 4. Once that is durable, the rest: that MANIFEST, the caller's own files
 //!    and `LOCK`.
 //!

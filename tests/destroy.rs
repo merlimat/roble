@@ -600,7 +600,8 @@ async fn crashed(fs: &SimFs, dir: &Path) -> Vec<BTreeMap<String, Vec<u8>>> {
 
 /// The open that follows a stopped destroy may stop as well. Where the destroy
 /// left no marker, that open is a creation, beside a MANIFEST no creation
-/// writes: wherever it stops, the open after it has to take the directory.
+/// writes: wherever it stops, the open after it has to take the directory. The
+/// same where a creation has stopped there before, with its format marker.
 #[compio::test]
 async fn a_creation_that_stops_beside_what_a_destroy_left_is_finished_too() {
     let dir = PathBuf::from("/db");
@@ -610,30 +611,34 @@ async fn a_creation_that_stops_beside_what_a_destroy_left_is_finished_too() {
         since: Since::Created,
     };
     let left = left_without_a_marker(case, &dir).await;
+    let mut marked = left.clone();
+    marked.insert("marker.format-version.000001.016".to_string(), Vec::new());
 
-    for n in 1.. {
-        assert!(n < LONG, "the open never gets to its end");
-        let env = holding(&left, &dir).await;
-        if !opened_short(case, &env, &dir, Stop::Failure, n).await {
-            break;
+    for left in [left, marked] {
+        for n in 1.. {
+            assert!(n < LONG, "the open never gets to its end");
+            let env = holding(&left, &dir).await;
+            if !opened_short(case, &env, &dir, Stop::Failure, n).await {
+                break;
+            }
+            let when = format!("the creation failed at operation {n}");
+            case.finishes(&env, &dir, &when).await;
         }
-        let when = format!("the creation failed at operation {n}");
-        case.finishes(&env, &dir, &when).await;
-    }
 
-    let mut tried = BTreeSet::new();
-    for n in 1.. {
-        assert!(n < LONG, "the open never gets to its end");
-        let env = holding(&left, &dir).await;
-        if !opened_short(case, &env, &dir, Stop::Kill, n).await {
-            break;
-        }
-        for files in crashed(env.sim(), &dir).await {
-            if tried.insert(files.clone()) {
-                let env = holding(&files, &dir).await;
-                let names: Vec<&String> = files.keys().collect();
-                let when = format!("the creation crashed at operation {n}, {names:?}");
-                case.finishes(&env, &dir, &when).await;
+        let mut tried = BTreeSet::new();
+        for n in 1.. {
+            assert!(n < LONG, "the open never gets to its end");
+            let env = holding(&left, &dir).await;
+            if !opened_short(case, &env, &dir, Stop::Kill, n).await {
+                break;
+            }
+            for files in crashed(env.sim(), &dir).await {
+                if tried.insert(files.clone()) {
+                    let env = holding(&files, &dir).await;
+                    let names: Vec<&String> = files.keys().collect();
+                    let when = format!("the creation crashed at operation {n}, {names:?}");
+                    case.finishes(&env, &dir, &when).await;
+                }
             }
         }
     }

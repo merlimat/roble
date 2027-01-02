@@ -1246,12 +1246,11 @@ nothing the database consists of is written over. Then go the old files with the
 format marker, then the manifest marker, then the rest, `LOCK` last, with the
 directory synced between. A stop leaves the whole database, an empty one whose
 obsolete files an open sweeps, or no marker and a MANIFEST that nothing names,
-which a creation removes before it writes its own, so that it may stop between
-its markers and still be finished. Open and create took each of these before,
-and Pebble does too, so neither accepts anything new. The one exception is a
-disk with no room for that MANIFEST or its marker: removing a database is how
-room is made, so there the files go without them, as they did before, and a
-stop can leave a part of a database that no open takes.
+beside which a creation goes ahead. Open and create took each of these before
+there was any of this, and Pebble does too. The one exception is a disk with no
+room for that MANIFEST or its marker: removing a database is how room is made,
+so there the files go without them, as they did before, and a stop can leave a
+part of a database that no open takes.
 
 `disk_usage()` is Oxia's `DiskSpaceUsage`: the bytes of every file in the
 directory, which is the measurement `roble.disk.size` reports and the call that
@@ -1434,19 +1433,26 @@ recorded. Pebble's own creation does write them that way round, and an open
 finishes what it leaves only when it holds nothing ("Opening and recovery"), so
 a checkpoint interrupted that way round is refused as soon as it holds data.
 
-**A directory holding a `marker.` file is refused rather than written into,
-unless it is a creation that did not finish.** A marker means either a database
-this would overwrite or a creation that stopped between its two markers. The
-second is told apart by holding no other database file: only the creation's own
-names — `LOCK`, `MANIFEST-000001`, `000002.log` and
-`marker.format-version.000001.016` — with the log empty. A file no database owns
-decides nothing and is left alone: Oxia keeps one of its own in the directory,
-written before the open that creates the database. Such a directory holds no
-write, so a creation finishes it, rewriting each of its own files whole. Refusing
-it instead would leave a directory no open will ever read again: a failure
-between the markers, and every later `create_if_missing` open failed. Anything more — a table, a later iteration of
-a marker, a log holding a write a database acknowledged before losing its
-manifest marker — is refused, and the operator clears the directory.
+**A directory with no manifest marker is created in only if it holds nothing
+anyone wrote.** Every database file there has to be one that a creation or a
+destroy leaves when it stops: `LOCK`, a MANIFEST, an empty log, or
+`marker.format-version.000001.016`. Those are written whole again, or swept as
+the open ends. To refuse them would leave a directory no open will ever read
+again, for a failure between the two markers.
+
+Anything else is refused before a file is written or removed, and the operator
+clears the directory: a table, a log that is not empty, a later iteration of a
+marker, a `CURRENT` or an `OPTIONS` file. That may be a database that lost its
+manifest marker, or both, to a copy or a removal that stopped, and a creation
+would drop what is left of it without a word. No creation leaves such a
+directory, and no destroy does but one that ran out of room ("`destroy()` and
+`disk_usage()`"). A file no database owns decides nothing and is left alone:
+Oxia keeps one of its own in the directory, written before the open that creates
+the database.
+
+Pebble refuses less: a log with a record in it, and not a table, which it
+deletes. The price of refusing more is that a removal that stopped there, whose
+rest used to be made a new database, now has to be finished by hand.
 
 Two numbers are worth stating. The MANIFEST takes file number 1 and the log 2,
 as Pebble's do, and the edit says 3 comes next, so the first flush numbers its
